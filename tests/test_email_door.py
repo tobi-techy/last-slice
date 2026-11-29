@@ -752,9 +752,18 @@ def test_a_chat_answer_is_written_by_the_model_in_its_own_voice(client, conn, mo
     monkeypatch.setattr(llm, "wired", lambda: True)
     seen: dict = {}
 
-    def complete(system, prompt, *, tier="main", max_tokens=220, temperature=0.7):
+    def complete(
+        system, prompt, *, tier="main", max_tokens=220, temperature=0.7, scratchpad=True, **kwargs
+    ):
+        if "FIGURES" not in system:
+            return None
         seen.update(
-            system=system, prompt=prompt, tier=tier, max_tokens=max_tokens, temperature=temperature
+            system=system,
+            prompt=prompt,
+            tier=tier,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            scratchpad=scratchpad,
         )
         return "I'm Last Slice. One slice is left this week and two asks are waiting on me."
 
@@ -947,10 +956,101 @@ def test_the_model_is_read_from_its_reasoning_channel_when_content_is_empty():
     def answer(**message):
         return {"choices": [{"message": message, "finish_reason": "length"}]}
 
-    assert llm._text(answer(content="", reasoning_content='{"kind": "chat"}')) == '{"kind": "chat"}'
-    assert llm._text(answer(content="", reasoning='{"kind": "ask"}')) == '{"kind": "ask"}'
-    assert llm._text(answer(content="  ", reasoning_content="  ")) is None
-    assert llm._text(answer(content="plain answer")) == "plain answer"
+    assert llm._scratchpad(answer(content="", reasoning_content='{"kind": "chat"}')) == '{"kind": "chat"}'
+    assert llm._scratchpad(answer(content="", reasoning='{"kind": "ask"}')) == '{"kind": "ask"}'
+    assert llm._scratchpad(answer(content="  ", reasoning_content="  ")) is None
+    assert llm._scratchpad(answer(content="plain answer")) == "plain answer"
+
+
+def test_a_person_reads_the_content_channel_and_never_the_scratchpad():
+    def answer(**message):
+        return {"choices": [{"message": message, "finish_reason": "length"}]}
+
+    empty = answer(content="", reasoning_content="We need answer in first person, max 55 words.")
+    assert llm._content(empty) is None
+    assert llm._content(answer(content="  ", reasoning="think")) is None
+    assert llm._content(answer(content="One slice left, Tobi.")) == "One slice left, Tobi."
+
+
+def _scratchpad_only(text: str = "We need answer in first person, max 55 words.") -> dict:
+    return {"choices": [{"message": {"content": "", "reasoning_content": text}, "finish_reason": "length"}]}
+
+
+def test_a_person_facing_call_turns_reasoning_off_and_takes_only_content(monkeypatch):
+    monkeypatch.setattr(llm, "wired", lambda: True)
+    payloads: list[dict] = []
+    replies = [_scratchpad_only(), _scratchpad_only("think")]
+
+    def http(method, url, payload=None, headers=None, *, timeout=None):
+        payloads.append(payload)
+        return replies.pop(0)
+
+    monkeypatch.setattr(llm, "_http", http)
+
+    assert llm.complete("s", "p", tier="cheap", scratchpad=False, attempts=1) is None
+    assert payloads[0]["reasoning_effort"] == "none"
+
+    assert llm.complete("s", "p", tier="cheap", attempts=1) == "think"
+    assert "reasoning_effort" not in payloads[1]
+
+
+def test_the_main_tier_is_never_asked_for_a_reasoning_level_it_lacks(monkeypatch):
+    monkeypatch.setattr(llm, "wired", lambda: True)
+    payloads: list[dict] = []
+
+    def http(method, url, payload=None, headers=None, *, timeout=None):
+        payloads.append(payload)
+        return {"choices": [{"message": {"content": "Fine."}}]}
+
+    monkeypatch.setattr(llm, "_http", http)
+
+    assert llm.complete("s", "p", scratchpad=False) == "Fine."
+    assert "reasoning_effort" not in payloads[0]
+
+
+def test_the_chat_call_asks_for_reasoning_off_a_short_budget_and_a_short_wait(monkeypatch):
+    seen: dict = {}
+
+    def complete(system, prompt, **kwargs):
+        seen.update(kwargs)
+        return None
+
+    monkeypatch.setattr(llm, "complete", complete)
+    template = voice.chat_answer(
+        question="hey slice, how is the week looking?",
+        name="Tunde",
+        agent={"figures": {}, "facts": {}},
+        topics=("week",),
+    )
+
+    assert seen["scratchpad"] is False
+    assert 300 <= seen["max_tokens"] <= 400
+    assert seen["timeout"] < 3.0
+    assert seen["attempts"] == 1
+    assert template.startswith("Hi Tunde.")
+
+
+def test_a_scratchpad_only_reply_never_reaches_the_person(client, conn, monkeypatch):
+    sent_mail(monkeypatch)
+    monkeypatch.setattr(llm, "wired", lambda: True)
+
+    def http(method, url, payload=None, headers=None, *, timeout=None):
+        system = payload["messages"][0]["content"]
+        if "JSON" in system:
+            return _scratchpad_only('{"kind": "chat"}')
+        return _scratchpad_only()
+
+    monkeypatch.setattr(llm, "_http", http)
+
+    response = client.post(
+        "/api/webhooks/inkbox", json=mail(body="thanks, appreciate it", subject="Thanks")
+    )
+
+    assert response.json()["kind"] == "chat"
+    reply = only_claim(conn)["draft_reply"]
+    assert reply.startswith("Hi Tunde. Nothing to decide, so nothing taken.")
+    assert "first person" not in reply
+    assert "55 words" not in reply
 
 
 def test_a_reasoning_model_still_classifies_and_is_understood(monkeypatch):
@@ -972,7 +1072,7 @@ def test_a_reasoning_model_still_classifies_and_is_understood(monkeypatch):
 def test_the_cheap_tier_gets_room_to_think(monkeypatch, call):
     seen: dict = {}
 
-    def fake_complete(system, prompt, *, tier="main", max_tokens=220, temperature=0.7):
+    def fake_complete(system, prompt, *, tier="main", max_tokens=220, temperature=0.7, **kwargs):
         seen.update(tier=tier, max_tokens=max_tokens)
         return None
 

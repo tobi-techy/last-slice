@@ -307,6 +307,7 @@ def remember(conn: sqlite3.Connection, claimant_id: int, event: str) -> str:
             temperature=0.2,
             timeout=READ_TIMEOUT,
             attempts=1,
+            scratchpad=False,
         )
     except Exception as error:  # a model that fails may not fail the app
         log.info("agent note skipped: %s", error)

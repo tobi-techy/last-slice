@@ -312,7 +312,7 @@ def refine(draft: str, *, pack: dict, name: str, ask: str) -> str:
         f"Rewrite this reply in the same spirit and the same decision:\n\n{draft}"
     )
     system = f"{LLM_SYSTEM} Voice: {VOICE_HINTS.get(pack['name'], VOICE_HINTS['plain'])}"
-    refined = llm.complete(system, prompt, max_tokens=220) or connectors.openrouter_complete(
+    refined = llm.complete(system, prompt, max_tokens=220, scratchpad=False) or connectors.openrouter_complete(
         system=system,
         prompt=prompt,
         max_tokens=220,
@@ -335,7 +335,8 @@ SELF_LINE = (
 CHAT_ANSWER_WORDS = 55
 CHAT_ANSWER_WORDS_WITH_IDENTITY = 70
 CHAT_TEMPERATURE = 0.6
-CHAT_MAX_TOKENS = 300
+CHAT_MAX_TOKENS = 320
+CHAT_TIMEOUT = 2.6
 END_OF_SENTENCE = ".!?"
 CLOSERS = "\"'”’)]"
 
@@ -365,7 +366,9 @@ def chat_answer(
     """Answer a conversation the way this claimant's agent talks, or in the template.
 
     The cheap tier writes it, because a conversation wants an instinct in a couple of
-    seconds rather than a considered minute. The rules route the message and the
+    seconds rather than a considered minute, so it is asked with reasoning off and a
+    budget under three seconds: a reasoning model given room to think spends the whole
+    window thinking and hands back a half-written answer. The rules route the message and the
     template is the floor: an answer that is silent, too long, unfinished, or carrying
     a number that is not in ``agent.figures`` is thrown away, because a friendly reply
     with an invented figure is worse than a dull one.
@@ -385,6 +388,9 @@ def chat_answer(
         tier="cheap",
         max_tokens=CHAT_MAX_TOKENS,
         temperature=CHAT_TEMPERATURE,
+        timeout=CHAT_TIMEOUT,
+        attempts=1,
+        scratchpad=False,
     )
     return _written(written or "", allowed=allowed, name=name, limit=limit) or template
 
