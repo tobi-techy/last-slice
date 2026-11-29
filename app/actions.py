@@ -263,7 +263,7 @@ def _kind(conn: sqlite3.Connection, claim: Claim) -> str:
         return "ask"
     if len(text.split()) > CHAT_MAX_WORDS or ACTION_MARKERS.search(text):
         return "ask"
-    if _topic(text):
+    if _topics(text):
         return "chat"
     if (claim.category or "favor").lower() != "favor":
         return "ask"
@@ -274,36 +274,43 @@ def _kind(conn: sqlite3.Connection, claim: Claim) -> str:
     return llm.classify(text, claim.subject or "") or "ask"
 
 
-def _topic(text: str) -> str:
-    """Which question a short message is asking, if any, straight from the rules.
+def _topics(text: str) -> tuple[str, ...]:
+    """Every question a short message asks, straight from the rules.
 
     Matched anywhere in the message rather than at the first word, because people
     open with the thing that puzzles them ("who are you and what have you turned
-    down this week?") far more often than with a greeting. A message this quiet
-    still goes through the request-marker guard above before it can get here.
+    down this week?") far more often than with a greeting. All the matches are kept
+    rather than the first: a sentence that asks two things deserves two answers, and
+    taking only the first drops half of what was asked. A message this quiet still
+    goes through the request-marker guard above before it can get here.
     """
-    for topic, pattern in CHAT_TOPICS:
-        if pattern.search(text):
-            return topic
-    return ""
+    return tuple(topic for topic, pattern in CHAT_TOPICS if pattern.search(text))
 
 
-def _chat_line(conn: sqlite3.Connection, display_name: str, topic: str = "") -> str:
+def _chat_line(
+    conn: sqlite3.Connection,
+    display_name: str,
+    topics: tuple[str, ...] = (),
+    question: str = "",
+) -> str:
     open_claims = int(conn.execute("SELECT COUNT(*) FROM claims WHERE status = 'held'").fetchone()[0] or 0)
-    ledger = None
-    if topic == "ledger":
-        total = int(conn.execute("SELECT COUNT(*) FROM ledger_entries").fetchone()[0] or 0)
-        denied = int(
-            conn.execute("SELECT COUNT(*) FROM ledger_entries WHERE verdict = 'deny'").fetchone()[0] or 0
-        )
-        last = conn.execute("SELECT reason FROM ledger_entries ORDER BY id DESC LIMIT 1").fetchone()
-        ledger = {"total": total, "denied": denied, "last": last["reason"] if last else ""}
-    return voice.chat_line(
+    total = int(conn.execute("SELECT COUNT(*) FROM ledger_entries").fetchone()[0] or 0)
+    denied = int(
+        conn.execute("SELECT COUNT(*) FROM ledger_entries WHERE verdict = 'deny'").fetchone()[0] or 0
+    )
+    # "What have you turned down" wants a refusal, so the newest denial leads and
+    # the newest row of any kind is only the fallback when nothing was refused.
+    last = conn.execute(
+        "SELECT reason FROM ledger_entries WHERE verdict = 'deny' ORDER BY id DESC LIMIT 1"
+    ).fetchone() or conn.execute("SELECT reason FROM ledger_entries ORDER BY id DESC LIMIT 1").fetchone()
+    ledger = {"total": total, "denied": denied, "last": last["reason"] if last else ""}
+    return voice.chat_answer(
+        question=question,
         name=display_name,
         week=scoring.week_state(conn),
         open_claims=open_claims,
         url=os.environ.get("LAST_SLICE_PUBLIC_URL", "").strip(),
-        topic=topic,
+        topics=topics,
         ledger=ledger,
     )
 
@@ -340,7 +347,7 @@ def _chat(
     now: Any,
 ) -> dict[str, Any]:
     """Somebody said hello. Log it, answer it, and spend no slice and no decision on it."""
-    line = _chat_line(conn, claimant["display_name"], _topic(claim.text or ""))
+    line = _chat_line(conn, claimant["display_name"], _topics(claim.text or ""), claim.text or "")
     stamp = now.isoformat(timespec="seconds")
     cur = conn.execute(
         "INSERT INTO claims(claimant_id, source, raw_text, ask_summary, category, stake, score, factors, "

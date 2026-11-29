@@ -12,6 +12,7 @@ factor that decided it, so the ledger is an argument and not a mood.
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
 
 from . import db
@@ -221,9 +222,22 @@ def reason_line(name: str, factors: dict, pack: dict) -> str:
     return sentence[0].upper() + sentence[1:]
 
 
+_HANDLE = re.compile(r"^(?:\+?\d[\d\s().-]{4,}|[^@\s]+@[^@\s]+)$")
+
+
 def first_name(display_name: str) -> str:
     cleaned = (display_name or "").strip()
     return cleaned.split()[0] if cleaned else "there"
+
+
+def looks_like_handle(name: str) -> bool:
+    """A phone number or an email address is how you reach somebody, not their name."""
+    return bool(_HANDLE.match((name or "").strip()))
+
+
+def greet_name(display_name: str) -> str:
+    """The name a reply may open with: empty when all we have is a handle to reach them on."""
+    return "" if looks_like_handle(display_name) else first_name(display_name)
 
 
 def draft_reply(
@@ -247,7 +261,7 @@ def draft_reply(
     else:
         template = _pick(templates, seed)
     body = template.format(
-        first=first_name(display_name),
+        first=greet_name(display_name) or "there",
         times=count_word(times),
         category=_category(factors),
         soon="Tuesday",
@@ -263,10 +277,21 @@ def trim_words(text: str, limit: int = MAX_WORDS) -> str:
     return " ".join(parts[:limit]).rstrip(",;:") + "."
 
 
+CHARACTER = (
+    "You are Last Slice. You decide what one person's week has room for, and you have a "
+    "temperament about it. You read the ask first and say the read out loud, then back it "
+    "with one number: 'my gut says no, you are at one slice and this is the third ask this "
+    "week', never 'currently you have 1 slice remaining'. You are blunt and dry. Contractions, "
+    "short sentences, and you say 'you'. You never hedge, never say you would be happy to "
+    "help, never apologise for having limits, and never use an exclamation mark. You have "
+    "opinions about asks and are not shy about them: four hours for a favour earns a raised "
+    "eyebrow in one clause. You answer the question, give one instinctive line, and never "
+    "rattle off the whole state of the week."
+)
+
 LLM_SYSTEM = (
-    "You write one short email reply for a person protecting their own finite time. "
-    "Keep the voice exactly as instructed. Under 90 words. No exclamation marks, no "
-    "emoji, no apologies for having limits. Return only the email body, no subject line."
+    f"{CHARACTER} You are now writing one short email reply on your own behalf. "
+    "Under 90 words. Return only the email body, no subject line."
 )
 
 VOICE_HINTS = {
@@ -308,24 +333,133 @@ SELF_LINE = (
 )
 
 
+CHAT_ANSWER_WORDS = 55
+CHAT_TEMPERATURE = 0.6
+CHAT_MAX_TOKENS = 200
+
+CHAT_SYSTEM = (
+    f"{CHARACTER}\n\n"
+    "Somebody just messaged you and you are answering in the first person. Rules:\n"
+    "- One short paragraph, at most 55 words. No lists, no headings, no markdown.\n"
+    "- Answer what they asked first, then one instinctive line. At most one figure in the "
+    "whole answer. If they asked who you are, say what you do before anything else.\n"
+    "- Never address them by a phone number or an email address. You do not know their name, "
+    "so do not use one.\n"
+    "- The only facts and numbers you may state are in FIGURES. Any other number is a lie, so "
+    "do not round, estimate, or invent one. Do not describe yourself as an AI model.\n\n"
+    "FIGURES\n{figures}"
+)
+
+
+def _figures_block(week: dict, open_claims: int, ledger: dict, url: str) -> tuple[str, set[int]]:
+    """The facts a written answer may use, and every number in them.
+
+    The allowed set is read back out of the block itself rather than built
+    alongside it, so a figure can never be added to the prompt without also
+    becoming legal in the answer.
+    """
+    left = int(week.get("slices_left", 0) or 0)
+    total = int(week.get("slices_per_week", 0) or 0)
+    hours_left = max(
+        0.0,
+        float(week.get("capacity_hours", 0) or 0) - float(week.get("hours_committed", 0) or 0),
+    )
+    record = ledger or {}
+    lines = [
+        f"- slices left this week: {left}",
+        f"- slices in a normal week: {total}",
+        f"- hours of the week's capacity still open: {hours_left:g}",
+        f"- messages waiting on a decision: {open_claims}",
+        f"- verdicts on the public ledger: {int(record.get('total', 0) or 0)}",
+        f"- of those, refusals: {int(record.get('denied', 0) or 0)}",
+    ]
+    if record.get("last"):
+        lines.append(f"- the newest refusal, in the ledger's own words: {record['last']}")
+    if url:
+        lines.append(f"- the public ledger page: {url}")
+    block = "\n".join(lines)
+    return block, {int(number) for number in re.findall(r"\d+", block)}
+
+
+def _written(answer: str, *, allowed: set[int], name: str) -> str | None:
+    """A written answer, or None when it is not fit to go out under this app's name."""
+    body = " ".join((answer or "").split())
+    if not body or len(body.split()) > CHAT_ANSWER_WORDS:
+        return None
+    if "```" in body or re.search(r"(^|\s)[-*•]\s", body):
+        return None
+    if looks_like_handle(name) and name.strip() in body:
+        return None
+    invented = [number for number in re.findall(r"\d+", body) if int(number) not in allowed]
+    if invented:
+        log.info("llm chat answer rejected, numbers not on offer: %s", invented)
+        return None
+    return body
+
+
+def chat_answer(
+    *,
+    question: str,
+    name: str,
+    week: dict,
+    open_claims: int,
+    url: str = "",
+    topics: tuple[str, ...] = (),
+    ledger: dict | None = None,
+) -> str:
+    """Answer a conversation the way the agent talks, or in the template when it cannot.
+
+    The rules route the message and the template is the floor: a written answer that
+    is silent, too long, or carries a number that is not in the figures is thrown
+    away, because a friendly reply with an invented figure is worse than a dull one.
+    """
+    from . import llm
+
+    template = chat_line(
+        name=name,
+        week=week,
+        open_claims=open_claims,
+        topics=topics,
+        ledger=ledger,
+    )
+    if not (question or "").strip():
+        return template
+    block, allowed = _figures_block(week, open_claims, ledger or {}, url)
+    asked = ", ".join(topics) if topics else "nothing in particular"
+    prompt = f"They wrote:\n{question.strip()[:1200]}\n\nWhat they asked about: {asked}."
+    written = llm.complete(
+        CHAT_SYSTEM.format(figures=block),
+        prompt,
+        max_tokens=CHAT_MAX_TOKENS,
+        temperature=CHAT_TEMPERATURE,
+    )
+    answer = _written(written or "", allowed=allowed, name=name)
+    if answer:
+        return answer
+    if written:
+        log.info("llm chat answer rejected, answering from the template")
+    return template
+
+
 def chat_line(
     *,
     name: str,
     week: dict,
     open_claims: int,
-    url: str = "",
-    topic: str = "",
+    topics: tuple[str, ...] = (),
     ledger: dict | None = None,
 ) -> str:
     """The immediate answer when a message is not an ask.
 
     Every number comes from the app's own state, because this is the one place the
     agent speaks before a human has read the draft, and a friendly reply carrying an
-    invented figure would be worse than no reply at all. ``topic`` picks which of
-    those numbers answers what was actually asked: a person asking what was turned
-    down gets the ledger back, not a hello.
+    invented figure would be worse than no reply at all. ``topics`` holds everything
+    the message actually asked about, and each one is answered: somebody asking who
+    this is *and* what got turned down hears both, rather than whichever rule happened
+    to match first.
     """
-    first = first_name(name)
+    first = greet_name(name)
+    opener = f"Hi {first}" if first else "Hi"
     left = int(week.get("slices_left", 0) or 0)
     total = int(week.get("slices_per_week", 0) or 0)
     if left <= 0:
@@ -351,31 +485,40 @@ def chat_line(
         if hours_left >= 0.5
         else "no hours of the week's capacity left"
     )
-    record = ledger or {}
-    record_total = int(record.get("total", 0) or 0)
-    record_denied = int(record.get("denied", 0) or 0)
-    if topic == "identity":
-        body = f"Hi {first}. {SELF_LINE}"
-    elif topic == "ledger":
+
+    parts: list[str] = []
+    detail_at: int | None = None
+    if "identity" in topics:
+        parts.append(SELF_LINE)
+    if "ledger" in topics:
+        record = ledger or {}
+        record_total = int(record.get("total", 0) or 0)
+        record_denied = int(record.get("denied", 0) or 0)
         if record_total <= 0:
-            body = f"Hi {first}. The ledger is empty: nothing has been granted or refused yet."
+            parts.append("The ledger is empty: nothing has been granted or refused yet.")
+        elif record_denied == 0:
+            parts.append(f"All {record_total} verdicts on the ledger so far came back as a yes.")
+        elif record_total == 1:
+            parts.append("The one verdict on the ledger so far came back as a no.")
         else:
-            if record_denied == 0:
-                body = f"Hi {first}. The ledger's {record_total} verdicts so far all came back as a yes."
-            elif record_total == 1:
-                body = f"Hi {first}. The one verdict on the ledger so far came back as a no."
-            else:
-                body = f"Hi {first}. {record_denied} of the {record_total} verdicts on the ledger came back as a no."
-            if record.get("last"):
-                body += f" The most recent: {record['last']}"
-    elif topic == "budget":
-        body = f"Hi {first}. {week_line}, with {hours_phrase}."
-    elif topic == "status":
-        body = f"Hi {first}. Right now {queue_line}."
-    else:
-        body = f"Hi {first}. {week_line}, and {queue_line}."
-    if url:
-        body += f" If you want something from me, ask in a sentence and it lands at {url}."
-    else:
-        body += " If you want something from me, ask in a sentence and I'll put it in the queue."
+            parts.append(f"{record_denied} of the {record_total} verdicts on the ledger came back as a no.")
+        if record.get("last"):
+            detail_at = len(parts)
+            parts.append(f"The most recent: {record['last']}")
+    if "budget" in topics:
+        parts.append(f"{week_line}, with {hours_phrase}.")
+    if "status" in topics:
+        parts.append(f"Right now {queue_line}.")
+    tail_at: int | None = None
+    if not parts or ("identity" in topics and not ({"budget", "status"} & set(topics))):
+        tail_at = len(parts)
+        parts.append(f"{week_line}, and {queue_line}.")
+    body = f"{opener}. " + " ".join(parts)
+    for spare in (tail_at, detail_at):
+        # An answer that has to lose a sentence loses the generic one first: what is
+        # left this week is nice to know, the reason somebody was refused is the answer.
+        if spare is None or len(body.split()) <= MAX_WORDS:
+            continue
+        del parts[spare]
+        body = f"{opener}. " + " ".join(parts)
     return trim_words(body)

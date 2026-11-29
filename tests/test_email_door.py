@@ -14,7 +14,7 @@ import json
 import httpx
 import pytest
 
-from app import actions, db, inkbox, intake, llm
+from app import actions, db, inkbox, intake, llm, voice
 
 MAILBOX = "slice-ai@inkboxmail.com"
 SENDER = "tunde@example.com"
@@ -426,12 +426,88 @@ def test_a_signature_question_with_a_ledger_question_answers_both(client, conn, 
     claim = conn.execute("SELECT * FROM claims ORDER BY id DESC LIMIT 1").fetchone()
     assert claim["status"] == "chatted"
     reply = claim["draft_reply"]
-    assert reply.startswith("Hi Tunde.")
+    assert reply.startswith("Hi Tunde. I'm Last Slice")
     assert "ledger" in reply
     assert reason in reply
+    assert reply.index("I'm Last Slice") < reply.index("so far came back as a no")
     assert ledger_count(conn) == 1
     assert len(seen) == 2
     assert seen[-1]["payload"]["body_text"] == reply
+
+
+@pytest.mark.parametrize("handle", ["+2349164904178", "tunde@example.com"])
+def test_a_handle_is_never_greeted_by_name(handle):
+    line = voice.chat_line(
+        name=handle,
+        week={"slices_left": 1, "slices_per_week": 2},
+        open_claims=1,
+        topics=("status",),
+    )
+
+    assert line.startswith("Hi. ")
+    assert handle not in line
+    assert "@" not in line
+
+
+def test_a_hello_gets_a_hello_and_no_ledger_paragraph(client, conn, monkeypatch):
+    sent_mail(monkeypatch)
+
+    response = client.post("/api/webhooks/inkbox", json=mail(body="hi", subject="Hello"))
+
+    assert response.json()["kind"] == "chat"
+    claim = only_claim(conn)
+    assert claim["status"] == "chatted"
+    reply = claim["draft_reply"]
+    assert reply.startswith("Hi Tunde.")
+    assert "ledger" not in reply
+    assert "Last Slice" not in reply
+    assert ledger_count(conn) == 0
+
+
+def test_the_ledger_answer_quotes_a_refusal_not_a_later_yes(client, conn, monkeypatch):
+    sent_mail(monkeypatch)
+    client.post(
+        "/api/webhooks/inkbox",
+        json=mail(
+            body="Can you look over the roadmap deck before Thursday?",
+            subject="Roadmap",
+            envelope_id="evt_mail_11",
+            thread="thr_a1",
+            message_id="<CAF1x9r7@mail.example.com>",
+        ),
+    )
+    actions.decide(conn, only_claim(conn)["id"], "refuse")
+    refusal = conn.execute("SELECT reason FROM ledger_entries ORDER BY id DESC LIMIT 1").fetchone()["reason"]
+
+    client.post(
+        "/api/webhooks/inkbox",
+        json=mail(
+            body="Could you read one paragraph and tell me if it lands?",
+            subject="A paragraph",
+            envelope_id="evt_mail_12",
+            thread="thr_a2",
+            message_id="<CAF1x9r8@mail.example.com>",
+        ),
+    )
+    actions.decide(conn, only_claim(conn)["id"], "grant")
+    granted = conn.execute("SELECT reason FROM ledger_entries ORDER BY id DESC LIMIT 1").fetchone()["reason"]
+    assert granted != refusal
+
+    response = client.post(
+        "/api/webhooks/inkbox",
+        json=mail(
+            body="what have you turned down?",
+            subject="Curious",
+            envelope_id="evt_mail_13",
+            thread="thr_a3",
+            message_id="<CAF1x9r9@mail.example.com>",
+        ),
+    )
+
+    assert response.json()["kind"] == "chat"
+    reply = only_claim(conn)["draft_reply"]
+    assert refusal in reply
+    assert granted not in reply
 
 
 @pytest.mark.parametrize(
@@ -481,6 +557,117 @@ def test_a_long_ambiguous_question_falls_to_an_ask(client, conn, monkeypatch):
     assert response.json()["kind"] == "ask"
     assert only_claim(conn)["status"] == "held"
     assert seen == []
+
+
+# ---------------------------------------------------------------- the written answer
+
+
+def test_one_character_writes_everything_the_agent_says():
+    assert voice.CHARACTER in voice.CHAT_SYSTEM
+    assert voice.CHARACTER in voice.LLM_SYSTEM
+    assert "my gut says no" in voice.CHARACTER
+    assert "happy to" in voice.CHARACTER
+
+
+
+def test_a_chat_answer_is_written_by_the_model_in_its_own_voice(client, conn, monkeypatch):
+    sent_mail(monkeypatch)
+    monkeypatch.setattr(llm, "wired", lambda: True)
+    seen: dict = {}
+
+    def complete(system, prompt, *, tier="main", max_tokens=220, temperature=0.7):
+        seen.update(
+            system=system, prompt=prompt, tier=tier, max_tokens=max_tokens, temperature=temperature
+        )
+        return "I'm Last Slice. One slice is left this week and two asks are waiting on me."
+
+    monkeypatch.setattr(llm, "complete", complete)
+
+    response = client.post("/api/webhooks/inkbox", json=mail(body="who are you?", subject="You"))
+
+    assert response.json()["kind"] == "chat"
+    claim = only_claim(conn)
+    assert claim["draft_reply"] == "I'm Last Slice. One slice is left this week and two asks are waiting on me."
+    assert claim["status"] == "chatted"
+    assert seen["tier"] == "main"
+    assert seen["temperature"] == pytest.approx(0.6)
+    assert seen["max_tokens"] == voice.CHAT_MAX_TOKENS
+    assert "slices left this week:" in seen["system"]
+    assert "who are you?" in seen["prompt"]
+    assert ledger_count(conn) == 0
+
+
+def test_an_answer_that_invents_a_number_is_thrown_away(client, conn, monkeypatch):
+    sent_mail(monkeypatch)
+    monkeypatch.setattr(llm, "wired", lambda: True)
+    monkeypatch.setattr(llm, "complete", lambda *a, **k: "You have 7 slices left this week.")
+
+    response = client.post(
+        "/api/webhooks/inkbox", json=mail(body="how many slices are left this week?", subject="Slices")
+    )
+
+    assert response.json()["kind"] == "chat"
+    reply = only_claim(conn)["draft_reply"]
+    assert "7" not in reply
+    assert reply.startswith("Hi Tunde. ")
+
+
+def test_an_unwired_gateway_still_answers(client, conn, monkeypatch):
+    sent_mail(monkeypatch)
+    monkeypatch.setattr(llm, "wired", lambda: False)
+
+    def no_network(*a, **k):
+        raise AssertionError("an unwired gateway must not open a connection")
+
+    monkeypatch.setattr(llm, "_http", no_network)
+
+    response = client.post("/api/webhooks/inkbox", json=mail(body="who are you?", subject="You"))
+
+    assert response.json()["kind"] == "chat"
+    claim = only_claim(conn)
+    assert claim["draft_reply"].startswith("Hi Tunde. I'm Last Slice")
+    assert claim["status"] == "chatted"
+
+
+def test_that_sentence_from_a_number_answers_identity_first_with_the_deny_count(client, conn, monkeypatch):
+    sent_mail(monkeypatch)
+    monkeypatch.setattr(llm, "wired", lambda: False)
+    phone = "+2349164904178"
+    stamp = "2026-11-24T09:00:00+00:00"
+    conn.execute(
+        "INSERT INTO claimants(handle, display_name, first_seen) VALUES(?, ?, ?)",
+        ("+2349164904179", "Someone else", stamp),
+    )
+    seed = int(conn.execute("SELECT id FROM claimants WHERE handle = ?", ("+2349164904179",)).fetchone()[0])
+    for index in range(11):
+        label = f"A neighbour {index}"
+        cur = conn.execute(
+            "INSERT INTO claims(claimant_id, source, public_label, created_at) VALUES(?, 'manual', ?, ?)",
+            (seed, label, stamp),
+        )
+        conn.execute(
+            "INSERT INTO ledger_entries(claim_id, public_label, verdict, score, reason, created_at) "
+            "VALUES(?, ?, ?, 0.5, ?, ?)",
+            (cur.lastrowid, label, "deny" if index < 3 else "grant", f"Reason number {index}", stamp),
+        )
+    conn.commit()
+
+    response = client.post(
+        "/api/webhooks/inkbox",
+        json=mail(
+            body="who are you and what have you turned down this week?",
+            subject="Who are you",
+            name=phone,
+        ),
+    )
+
+    assert response.json()["kind"] == "chat"
+    reply = only_claim(conn)["draft_reply"]
+    assert reply.startswith("Hi. I'm Last Slice")
+    assert "3 of the 11 verdicts" in reply
+    assert reply.index("I'm Last Slice") < reply.index("came back as a no")
+    assert phone not in reply
+    assert "@" not in reply
 
 
 # ---------------------------------------------------------------- the cheap tier
