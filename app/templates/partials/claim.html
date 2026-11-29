@@ -2,7 +2,7 @@
   <div class="card-top">
     <div class="card-id">
       <h2 class="card-name">{{ c.name }}</h2>
-      <div class="card-meta mono dim">{{ c.relationship|replace('_', ' ') }} &middot; {{ c.category }} &middot; {{ c.stake }} stakes &middot; {{ '%.1f'|format(c.hours) }}h &middot; via {{ c.source }}</div>
+      <div class="card-meta mono dim">{{ c.relationship|replace('_', ' ') }} &middot; {{ c.category }} &middot; {{ c.stake }} stakes &middot; {{ '%.1f'|format(c.hours) }}h &middot; via {% if c.source == 'imessage' %}iMessage{% else %}{{ c.source }}{% endif %}{% if c.phone %} {{ c.phone }}{% endif %}</div>
     </div>
     <div class="card-score">
       <span class="score-num">{{ '%.1f'|format(c.score) }}</span>
@@ -13,7 +13,7 @@
   <p class="card-ask">{{ c.ask_summary }}</p>
   <p class="card-reason">{{ c.reason }}</p>
   {% if c.delivery %}
-  <p class="delivery mono tiny{% if c.delivery.startswith('held') %} delivery-held{% endif %}">{{ c.delivery }}</p>
+  <p class="delivery mono tiny{% if c.delivery.startswith('held') %} delivery-held{% elif c.reply_status == 'failed' %} delivery-failed{% endif %}">{{ c.delivery }}</p>
   {% endif %}
 
   <div class="bars">

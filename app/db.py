@@ -93,7 +93,20 @@ SCHEMA_V2 = """
 ALTER TABLE claims ADD COLUMN delivery TEXT;
 """
 
-MIGRATIONS: list[str] = [SCHEMA_V1, SCHEMA_V2]
+SCHEMA_V3 = """
+ALTER TABLE claimants ADD COLUMN phone TEXT NOT NULL DEFAULT '';
+ALTER TABLE claimants ADD COLUMN imessage_conversation_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE claims ADD COLUMN reply_status TEXT NOT NULL DEFAULT '';
+ALTER TABLE claims ADD COLUMN reply_error TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS imessage_events (
+    event_id        TEXT PRIMARY KEY,
+    event_type      TEXT NOT NULL DEFAULT '',
+    received_at     TEXT NOT NULL
+);
+"""
+
+MIGRATIONS: list[str] = [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3]
 
 
 def data_dir() -> pathlib.Path:

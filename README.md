@@ -15,7 +15,8 @@ Built for [Fly.io Hacksgiving](https://fly.io/hacksgiving/).
 ## The loop
 
 1. **A door opens.** An ask arrives by email webhook, a Slack event, a GitHub
-   issue comment, or the desk's own form. Four doors, one record.
+   issue comment, an iMessage through Inkbox, or the desk's own form. Five doors,
+   one record.
 2. **The agent scores it.** Relationship, history with you, upside, and this
    week's remaining capacity, weighted and then shrunk by scarcity.
 3. **It drafts the reply.** Template voice by default: short, warm, unambiguous.
@@ -156,10 +157,13 @@ Last Slice to work; each one only adds a door.
 | `POST /api/intake/slack` | A Slack `event_callback` carrying a message. |
 | `POST /api/intake/github` | A GitHub issue comment. |
 | `POST /api/intake/manual` | `{name, text, relationship?}` for scripts and the demo. |
+| `POST /api/webhooks/inkbox` | An Inkbox `imessage.received` webhook. A replay of the same envelope is a 200 no-op. |
 | `GET /healthz` | Counts, the week's budget, and which doors are wired. |
 
 Intake routes require `X-Last-Slice-Token` when `LAST_SLICE_TOKEN` is set. `/` and
-`/desk` stay reachable, which is what makes the ledger public.
+`/desk` stay reachable, which is what makes the ledger public. The Inkbox webhook
+is the one exception: a provider callback cannot carry that header, so its only
+guard is the envelope id, which makes a replay free and a forger cheap.
 
 ## The anonymity contract
 
@@ -173,9 +177,9 @@ changes even when their relationship does.
 
 Verified on this machine, with the command in the repository history:
 
-- `pytest -q` passes — 94 tests over schema, scoring, identity, intake, voice,
-  ledger anonymity, the desk's decisions, and the connector, memory, and model
-  layers against mocked transports.
+- `pytest -q` passes — 124 tests over schema, scoring, identity, intake, voice,
+  ledger anonymity, the desk's decisions, the iMessage door, and the connector,
+  memory, and model layers against mocked transports.
 - `./scripts/seed.py` and `BASE_URL=… ./scripts/demo.sh` run clean end to end
   against a live uvicorn on the same code.
 - `./deploy/sprite.sh --dry-run` prints the exact commands, and the deploy path
@@ -192,6 +196,34 @@ command away and neither blocks the demo.
 OpenRouter is wired but not the live path for this entry: that account returns
 `402 insufficient credits`, so every reply it would have rewritten comes from the
 template, which is the path the tests cover anyway.
+
+## The iMessage door
+
+A text lands as an ask and leaves as a text, with a human in between. Inkbox owns
+the number and the Apple-side connection; this app only ever sees a JSON envelope
+and a conversation id:
+
+    POST {INKBOX_BASE_URL}/imessage/messages?agent_identity_id=<id>
+    {"conversation_id": "conv_…", "text": "…"}
+
+An `imessage.received` envelope becomes a claim with `source = "imessage"`, the
+sender's number and conversation id stored on the claimant. Outbound echoes, our
+own numbers, group messages with no attributable sender, and every other event
+type are a 200 no-op. A stranger's first text gets a receipt instead of a drafted
+reply — the ledger link and a line saying a human is reading — and an iMessage
+claim is always held, even when its category is pre-approved, because the whole
+point is that a person decides before the phone answers.
+
+Replies go back through the same conversation. A failed send is recorded on the
+claim (`reply_status`, `reply_error`, and the desk's `reply failed`), never raised
+to the person clicking the button.
+
+`INKBOX_BASE_URL` should point at the Sprites Custom API connector, in which case
+no key exists anywhere in the deployment. A direct key is the alternative and is
+the only case that reads `INKBOX_API_KEY`. `INKBOX_AGENT_ID` names the identity
+that owns the number, `INKBOX_OWN_NUMBERS` lists any other number that is us, and
+`LAST_SLICE_PUBLIC_URL` is the ledger a stranger is pointed at. All of them show
+up under `imessage` on `/healthz`.
 
 ## Doors that need more than a key
 
