@@ -277,13 +277,56 @@ desk click. The rules run cheapest first and every one of them leans towards `as
 Anything else, including a silent model, is an ask and waits for a person. A chat
 claim is stored with status `chatted` and a line of conversation, but it never
 reaches `_finish` and never publishes a ledger row: nothing was granted, refused,
-or spent, so a public row would be a fiction. Its reply can only quote numbers from
-this app's own state — the week's remaining slices and hours, the size of the
-queue, and the ledger's count of yes and no with its most recent reason.
+or spent, so a public row would be a fiction. Its reply is written from the agent
+that belongs to whoever wrote in (below), so the figures in it are that one
+person's own record plus the week's budget, which is everybody's.
 
 A chat that arrives inside a thread that already has an open card is appended to
 that card and gets no conversational reply, because the human is about to answer
 there anyway.
+
+## One agent per number
+
+Every number and address that writes in gets an agent of its own, not a turn on one
+global voice. `app/agents.py` is the whole of it, and the table behind it is
+`claimant_agents`, one row per claimant keyed by `claimant_id`: a `read` (the short
+note the agent keeps about this person), when it last changed, and a `turns` count
+that goes up every time the agent answers or a decision lands. The row is created on
+first contact and is deleted with the claimant, so the memory cannot outlive the
+person it describes.
+
+`agents.view` assembles what that one agent knows, and it is careful about what it
+does not know: this person's identity and their own notes and tags, their asks with
+the verdict, score, and date on each, how many of theirs were granted or refused,
+the run of recent decisions, what they already hold this week, the last few lines of
+conversation, and the note the agent has written for itself. The only shared facts
+are the week's slices left, the hours still open, and that the ledger is public with
+the names off — those are true of everybody and so leak nothing. Another claimant's
+name, handle, or count is reached for nowhere, which is why two people asking the
+same question get two different sentences: one gets its own refusal quoted back and
+the other gets its own, or, if neither has a history, "Nothing of yours on my ledger
+yet."
+
+`agents.figures` turns that view into the block the cheap tier reads and, from the
+same block, the set of numbers the answer is allowed to contain, so a number cannot
+appear in the prompt without also being legal in the reply. `voice.chat_answer` keeps
+its guards: a written answer that is silent, too long, unfinished, or carrying a
+number outside that set is thrown away and the template stands. The template is the
+floor, and it answers in about a third of a millisecond because it reads the view and
+writes a sentence.
+
+The read grows from what happens. `agents.remember` is called after every answered
+chat and after every decided ask, and it asks the cheap tier for a two-sentence note
+in third person. That call is bounded — `READ_TIMEOUT` of six seconds, one attempt —
+and it is a no-op when the model does not answer: the turn is still counted, the note
+simply keeps its last value. A gateway that is slow or down costs the memory, never
+a decision or a reply. `_tidy` keeps the note to one line and two sentences and
+strips anything that looks like an email address or a phone number, so the note
+cannot become a way to reach someone.
+
+The desk shows the agent on the card that is waiting (`Ada's agent · 3 turns ·
+<the note>`), `/healthz` reports how many claimants have an agent that has taken a
+turn as `agents`, and nothing else about the pages changed.
 
 ## Doors that need more than a key
 
