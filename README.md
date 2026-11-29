@@ -15,7 +15,8 @@ Built for [Fly.io Hacksgiving](https://fly.io/hacksgiving/).
 ## The loop
 
 1. **A door opens.** An ask arrives by email webhook, a Slack event, a GitHub
-   issue comment, or the desk's own form. Four doors, one record.
+   issue comment, the desk's own form, or a text message on the operator's Mac.
+   Five doors, one record.
 2. **The agent scores it.** Relationship, history with you, upside, and this
    week's remaining capacity, weighted and then shrunk by scarcity.
 3. **It drafts the reply.** Template voice by default: short, warm, unambiguous.
@@ -141,6 +142,75 @@ Optional variables, all forwarded when present in your shell:
 `.env.example` lists every variable with empty values. No key is required for
 Last Slice to work; each one only adds a door.
 
+## The iMessage door
+
+An ask that arrives by text is the real thing: no form, no paste, no typed name.
+`tools/imessage_bridge.py` watches the Mac's Messages database and files each
+message from someone else through the same intake the desk form uses, so the
+agent scores it exactly as it scores an email. `deploy/imessage.sh` is the
+launcher; it lives on the Mac, not on the Sprite, because that is where the
+messages are.
+
+The bridge only reads. `chat.db` is opened with `mode=ro&immutable=1`, so nothing
+is written back and no copy is taken. Nothing logs a message body at any level:
+the log line carries the sender, the body's length, and the claim id. The body
+travels exactly one place, as the `text` field of the POST to Last Slice. The
+public ledger still anonymises the sender, because the ledger pseudonymises every
+claimant whatever door they came through — that contract is unchanged by this.
+
+**Full Disk Access is the only setup step.** macOS protects
+`~/Library/Messages/chat.db`, so the program that runs the bridge must be granted
+access: **System Settings → Privacy & Security → Full Disk Access → `+`**, add
+`/usr/bin/python3` (or whichever `python3` the launcher picks, or the terminal app
+you start it from), then quit and reopen that terminal. Without it the bridge
+prints `operation not permitted` for `chat.db` and exits having touched nothing.
+
+Rehearse with `--dry-run`, which prints what it would post and posts nothing:
+
+```bash
+./deploy/imessage.sh --dry-run
+```
+
+Then, against the live app, the one line:
+
+```bash
+LAST_SLICE_URL=https://last-slice-app-bnchn.sprites.app ./deploy/imessage.sh --watch
+```
+
+`--once` files whatever is waiting and exits; `--watch` polls every five seconds
+(`--interval 10` to change that). `LAST_SLICE_TOKEN` is sent as
+`X-Last-Slice-Token` when the app requires it, and `IMESSAGE_DB` /
+`IMESSAGE_STATE` override the database and watermark paths for a rehearsal
+against a synthetic database.
+
+On its first run the bridge sets the watermark to the newest message already in
+the database, so installing it does not file months of history; after that it
+posts only what is newer, and a message that fails to deliver stays unfiled and
+is retried on the next poll rather than silently skipped. Text is read from
+`message.text` on older macOS and from `message.attributedBody`, the typedstream
+blob modern macOS writes instead, on current macOS. Sender names come from
+`~/Library/Application Support/AddressBook` when that is readable and fall back
+to the raw phone number or email when it is not.
+
+### The same door from a phone, with no Mac
+
+An iPhone Shortcut can POST to `/api/intake/manual` directly, which is the path to
+show when the Mac is shut or when the ask arrives on a phone:
+
+1. Shortcuts → **+** → add **Ask for Input** (question: "Who is asking?"), then
+   **Get Contents of URL** pointing at
+   `https://last-slice-app-bnchn.sprites.app/api/intake/manual`, method `POST`,
+   header `content-type: application/json`, request body `JSON` with three fields:
+   `name` = the *Provided Input* from Ask for Input, `text` = *Shortcut Input*,
+   `relationship` = an empty text.
+2. In the shortcut's settings turn on **Show in Share Sheet** and accept text.
+3. In Messages, share the ask → Last Slice. It lands on the desk scored like any
+   other claim; the desk marks it `via manual` rather than `via imessage`, which
+   is the honest difference between the two doors.
+
+If the app runs with `LAST_SLICE_TOKEN` set, add an `X-Last-Slice-Token` header to
+the same request in step 1.
+
 ## Endpoints
 
 | Route | What it does |
@@ -173,7 +243,7 @@ changes even when their relationship does.
 
 Verified on this machine, with the command in the repository history:
 
-- `pytest -q` passes — 94 tests over schema, scoring, identity, intake, voice,
+- `pytest -q` passes — 110 tests over schema, scoring, identity, intake, voice,
   ledger anonymity, the desk's decisions, and the connector, memory, and model
   layers against mocked transports.
 - `./scripts/seed.py` and `BASE_URL=… ./scripts/demo.sh` run clean end to end
@@ -182,12 +252,22 @@ Verified on this machine, with the command in the repository history:
   was rehearsed against local shims for the `sprite` and `sprite-env` CLIs,
   including a second run that skips the seed and restarts the service.
 - The app boots from a fresh `data/` with no keys at all.
+- The iMessage bridge was run end to end against a synthetic `chat.db`: a
+  `--dry-run` printed the two inbound messages and skipped the one sent by the
+  account owner, then a real `--once` filed them to a live uvicorn
+  (`claim=16`, `claim=17`, both `held`), and `--watch --interval 2` picked up a
+  message inserted while it ran (`claim=18`). `via imessage` appears on the desk
+  and neither body appears anywhere in `/ledger.json`.
 
 Not verified here: a real deploy to a Sprite (that needs a `SPRITES_TOKEN`, and
-its health poll is the only honest proof), and live calls to the model gateway
+its health poll is the only honest proof), live calls to the model gateway
 and Pinecone (no keys in this environment; their request shapes are pinned by
-tests, and the fallback path is the one exercised end to end). Both are one
-command away and neither blocks the demo.
+tests, and the fallback path is the one exercised end to end), and the iMessage
+bridge against a real Messages database — that needs Full Disk Access on the Mac
+he is demoing from, which this machine cannot be granted. Both the plain `text`
+column and the typedstream `attributedBody` fallback are covered by the fixture,
+but the only proof of the real database is Tobi running `./deploy/imessage.sh
+--dry-run` once.
 
 OpenRouter is wired but not the live path for this entry: that account returns
 `402 insufficient credits`, so every reply it would have rewritten comes from the
