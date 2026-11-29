@@ -423,11 +423,13 @@ def test_a_v2_database_upgrades_without_losing_claimants():
     db.init_db()
     connection = db.connect()
     try:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
         row = connection.execute(
             "SELECT display_name, phone, imessage_conversation_id FROM claimants"
         ).fetchone()
         assert dict(row) == {"display_name": "Tunde", "phone": "", "imessage_conversation_id": ""}
         connection.execute("SELECT reply_status, reply_error FROM claims").fetchall()
+        connection.execute("SELECT mail_message_id, thread_ref FROM claims").fetchall()
+        connection.execute("SELECT claim_id, direction FROM claim_messages").fetchall()
     finally:
         connection.close()

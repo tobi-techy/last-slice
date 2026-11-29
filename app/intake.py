@@ -1,8 +1,8 @@
 """Turning the outside world into one shape: a claim.
 
-Five doors, one record. Email arrives from an AgentMail webhook, Slack from an
-Events API callback, GitHub from an issue webhook, iMessage from an Inkbox
-webhook, and anything else from a manual POST. Every door is normalised here so
+Six doors, one record. Email arrives from an AgentMail webhook, Slack from an
+Events API callback, GitHub from an issue webhook, iMessage and mail from Inkbox
+webhooks, and anything else from a manual POST. Every door is normalised here so
 the scoring code never has to know where a request came from.
 
 Nothing in this module is clever about the text: category and stakes come from
@@ -88,6 +88,8 @@ class Claim:
     channel: str = ""
     phone: str = ""
     conversation: str = ""
+    message_id: str = ""
+    thread_ref: str = ""
     raw: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -195,6 +197,92 @@ def from_email(payload: dict[str, Any]) -> Claim | None:
         subject=subject,
         external_ref=f"agentmail:{ref}" if ref else "",
         raw={"inbox_id": message.get("inbox_id", ""), "thread_id": message.get("thread_id", "")},
+    )
+
+
+QUOTE_START = re.compile(
+    r"^\s*(>"
+    r"|On\s.{6,}wrote:\s*$"
+    r"|-{2,}\s*Original Message"
+    r"|From:\s.+@"
+    r"|_{6,}\s*$)",
+    re.I,
+)
+SIGNATURE = re.compile(r"^\s*(--\s*$|—\s*$|Sent from my\b)", re.I)
+
+
+def strip_quotes(text: str) -> str:
+    """What this person wrote now, without the chain underneath it or the signature.
+
+    A reply arrives with the whole previous conversation attached, and scoring that
+    text reads the same sentence twice and calls it a new ask. The cut happens at
+    the first line that opens a quote block and again at a signature delimiter, so
+    what is left is the part that was actually typed above the fold.
+    """
+    kept: list[str] = []
+    for line in (text or "").replace("\r\n", "\n").split("\n"):
+        if QUOTE_START.match(line) or SIGNATURE.match(line):
+            break
+        kept.append(line)
+    return clean_text("\n".join(kept))
+
+
+def from_email_inkbox(payload: dict[str, Any]) -> Claim | None:
+    """An Inkbox 'message.received' webhook: mail into the mailbox the agent answers from.
+
+    The envelope carries the RFC 5322 ``message_id`` that a reply must quote to land
+    in the same thread, and a ``thread_id`` that ties the conversation together. The
+    quoted chain under the new lines is cut before anything is scored.
+    """
+    if str(payload.get("event_type") or "") != "message.received":
+        return None
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return None
+    message = data.get("message")
+    if not isinstance(message, dict):
+        return None
+    if str(message.get("direction") or "inbound").lower() != "inbound":
+        return None
+
+    name, email = parse_address(str(message.get("from_address") or ""))
+    if not email or email == inkbox.mailbox():
+        # No readable sender, or our own reply coming back through the webhook.
+        return None
+
+    subject = str(message.get("subject") or "").strip()
+    raw_body = str(message.get("body") or "")
+    body = strip_quotes(raw_body)
+    if not body.strip():
+        # A body of nothing but quotes is still a reply: fall back to the snippet
+        # rather than drop the person because the mailbox truncated the text.
+        body = strip_quotes(str(message.get("snippet") or raw_body))
+    if not (body.strip() or subject):
+        return None
+
+    contacts = data.get("contacts")
+    if isinstance(contacts, list):
+        for contact in contacts:
+            if isinstance(contact, dict) and str(contact.get("bucket") or "") == "from":
+                name = str(contact.get("name") or "").strip() or name
+                break
+
+    envelope = str(payload.get("id") or "")
+    return _claim(
+        source="email",
+        text=body or subject,
+        name=name or prettify(email),
+        email=email,
+        handle=email,
+        subject=subject,
+        external_ref=f"inkbox:{envelope}" if envelope else "",
+        message_id=str(message.get("message_id") or "").strip(),
+        thread_ref=str(message.get("thread_id") or "").strip(),
+        raw={
+            "mailbox_id": str(message.get("mailbox_id") or ""),
+            "body_state": str(message.get("body_state") or ""),
+            "has_attachments": bool(message.get("has_attachments")),
+        },
     )
 
 

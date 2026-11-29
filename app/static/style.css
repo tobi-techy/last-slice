@@ -222,6 +222,8 @@ h1, h2, h3, p, ul { margin: 0; }
 .card-name { font-size: 27px; font-weight: 400; line-height: 1.15; letter-spacing: -0.015em; }
 .card-meta { margin-top: 7px; font-size: 9.5px; letter-spacing: 0.16em; text-transform: uppercase; line-height: 1.8; }
 
+.card-subject { margin-top: 5px; letter-spacing: 0.04em; }
+
 .card-score { display: flex; flex-direction: column; align-items: flex-end; gap: 9px; flex: none; }
 .score-num { font-family: var(--mono); font-size: 31px; line-height: 0.9; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
 
@@ -313,6 +315,19 @@ select { width: auto; text-transform: uppercase; }
 .check { display: flex; align-items: center; gap: 10px; font-size: 14px; color: var(--dim); cursor: pointer; }
 .check input { appearance: none; width: 13px; height: 13px; border: 1px solid var(--rule-strong); background: transparent; cursor: pointer; flex: none; }
 .check input:checked { background: var(--ink); box-shadow: inset 0 0 0 2px var(--bg); }
+
+.thread {
+  margin-top: 18px;
+  padding: 14px 16px;
+  border-left: 2px solid var(--rule);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.thread-line { font-size: 14.5px; line-height: 1.5; color: var(--ink); white-space: pre-wrap; max-width: 62ch; }
+.thread-line .mono { display: block; margin-bottom: 3px; letter-spacing: 0.06em; text-transform: uppercase; }
+.thread-out { color: var(--dim); }
 
 .recent { list-style: none; padding: 0; display: flex; flex-direction: column; }
 

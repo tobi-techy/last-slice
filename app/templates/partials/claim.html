@@ -3,6 +3,9 @@
     <div class="card-id">
       <h2 class="card-name">{{ c.name }}</h2>
       <div class="card-meta mono dim">{{ c.relationship|replace('_', ' ') }} &middot; {{ c.category }} &middot; {{ c.stake }} stakes &middot; {{ '%.1f'|format(c.hours) }}h &middot; via {% if c.source == 'imessage' %}iMessage{% else %}{{ c.source }}{% endif %}{% if c.phone %} {{ c.phone }}{% endif %}</div>
+      {% if c.subject %}
+      <div class="card-subject mono tiny dim">{{ c.subject }}</div>
+      {% endif %}
     </div>
     <div class="card-score">
       <span class="score-num">{{ '%.1f'|format(c.score) }}</span>
@@ -25,6 +28,17 @@
     </div>
     {% endfor %}
   </div>
+
+  {% if c.thread|length > 1 %}
+  <div class="thread">
+    {% for m in c.thread %}
+    <p class="thread-line{% if m.direction == 'outbound' %} thread-out{% endif %}">
+      <span class="mono tiny dim">{{ 'you' if m.direction == 'outbound' else c.name }} &middot; {{ m.created_at|when }}</span>
+      {{ m.body }}
+    </p>
+    {% endfor %}
+  </div>
+  {% endif %}
 
   {% if c.neighbours %}
   <p class="reminds mono tiny dim">reminds it of

@@ -299,3 +299,35 @@ def refine(draft: str, *, pack: dict, name: str, ask: str) -> str:
         log.warning("llm refinement rejected, keeping template: %s words", len(words))
         return draft
     return refined.strip()
+
+
+def chat_line(*, name: str, week: dict, open_claims: int, url: str = "") -> str:
+    """The immediate answer when a message is not an ask.
+
+    Every number comes from the app's own state, because this is the one place the
+    agent speaks before a human has read the draft, and a friendly reply carrying an
+    invented figure would be worse than no reply at all.
+    """
+    first = first_name(name)
+    left = int(week.get("slices_left", 0) or 0)
+    total = int(week.get("slices_per_week", 0) or 0)
+    if left <= 0:
+        week_line = "This week is full"
+    elif total and left >= total:
+        week_line = f"All {total} of this week's slices are still open"
+    elif left == 1:
+        week_line = "One slice is left this week"
+    else:
+        week_line = f"{left} of {total} slices are left this week"
+    if open_claims <= 0:
+        queue_line = "nothing is waiting on a decision"
+    elif open_claims == 1:
+        queue_line = "one message is waiting on a decision"
+    else:
+        queue_line = f"{open_claims} messages are waiting on a decision"
+    body = f"Hi {first}. {week_line}, and {queue_line}."
+    if url:
+        body += f" If you want something from me, ask in a sentence and it lands at {url}."
+    else:
+        body += " If you want something from me, ask in a sentence and I'll put it in the queue."
+    return trim_words(body)

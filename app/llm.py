@@ -36,6 +36,14 @@ _ASSESS_SYSTEM = (
     "Upside is how much the person asking stands to gain, not how much they want it."
 ) % ", ".join(sorted(CATEGORY_UPSIDE))
 
+_CLASSIFY_SYSTEM = (
+    "You read one message sent to a busy person and decide what it is. Reply with JSON "
+    'only, no prose: {"kind": "chat"} or {"kind": "ask"}. A message is an ask when it '
+    "wants a yes or a no, a slot on their calendar, money, work, an opinion, or anything "
+    "they would have to stop and decide about. Greetings, thanks, congratulations, "
+    "quick confirmations and small talk are chat. If you cannot tell, answer ask."
+)
+
 
 def base_url() -> str:
     return (os.environ.get("LLMAPI_BASE_URL") or DEFAULT_BASE).rstrip("/")
@@ -206,3 +214,22 @@ def assess(text: str, subject: str = "") -> dict[str, Any] | None:
     if upside is not None:
         verdict["upside"] = max(0.0, min(1.0, upside))
     return verdict
+
+
+def classify(text: str, subject: str = "") -> str | None:
+    """Cheap tier: is this somebody talking, or somebody asking for something?
+
+    Returns ``"chat"`` or ``"ask"``, and None whenever the model is silent or
+    unsure. None is the answer that keeps the door shut: the caller treats it as
+    an ask, so an unreadable message is still held for a person to decide.
+    """
+    if not wired() or not (text or subject):
+        return None
+    prompt = f"Subject: {subject}\n\nMessage:\n{text}"[:4000]
+    raw = _parsed(complete(_CLASSIFY_SYSTEM, prompt, tier="cheap", max_tokens=20, temperature=0.0))
+    kind = str((raw or {}).get("kind") or "").strip().lower()
+    if kind not in ("chat", "ask"):
+        if kind:
+            log.info("llm: dropped unknown message kind %r", kind[:40])
+        return None
+    return kind

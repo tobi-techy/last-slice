@@ -1,4 +1,4 @@
-"""The Sprite's one process: a desk, a ledger, five doors.
+"""The Sprite's one process: a desk, a ledger, six doors.
 
 FastAPI on a single port, Jinja templates rendered on the server, one small CSS
 file, and a few lines of JavaScript for the ledger's live rows. There is no build
@@ -109,20 +109,36 @@ def _ingested(claim: intake.Claim) -> dict[str, Any]:
 
 
 def _record(conn, claim: intake.Claim) -> dict[str, Any]:
+    """One inbound message, whatever shape it took: a new ask, a chat, or a follow-up."""
     result = actions.ingest(conn, claim)
-    return {
+    row = result["claim"]
+    body: dict[str, Any] = {
         "ok": True,
         "claim_id": result["claim_id"],
         "name": claim.name,
-        "category": claim.category,
-        "stake": claim.stake,
-        "score": result["evaluation"]["score"],
-        "verdict": result["evaluation"]["verdict"],
+        "source": claim.source,
         "status": result["status"],
-        "reason": result["evaluation"]["reason"],
-        "draft": result["claim"]["draft_reply"],
+        "draft": row["draft_reply"],
         "delivery": result["delivery"],
     }
+    if result.get("chat"):
+        body["kind"] = "chat"
+        return body
+    if result.get("followup"):
+        body["kind"] = "followup"
+        body["subject"] = row["subject"]
+        return body
+    body.update(
+        {
+            "kind": "ask",
+            "category": row["category"],
+            "stake": row["stake"],
+            "score": row["score"],
+            "verdict": row["verdict"],
+            "reason": row["reason"],
+        }
+    )
+    return body
 
 
 def _breakdown(factors: dict[str, Any]) -> list[dict[str, Any]]:
@@ -162,6 +178,7 @@ def _settings_payload(conn) -> dict[str, Any]:
         "thanksgiving": db.setting_bool(conn, "thanksgiving_mode"),
         "auto_send": db.setting_bool(conn, "auto_send"),
         "preapproved": db.setting_list(conn, "preapproved_categories"),
+        "chat_replies": db.setting_bool(conn, "chat_replies"),
         "voice": voice.pack_for(conn)["label"],
         "signoff": actions.signoff(),
     }
@@ -177,6 +194,7 @@ def _desk_context(conn) -> dict[str, Any]:
         "stats": actions.stats(conn),
         "week": actions.week(conn),
         "connectors": {**connectors.status(), "imessage": inkbox.wired()},
+        "chats": actions.chats(conn),
         "relationships": sorted(claimants.RELATIONSHIP_WEIGHTS),
         "version": __version__,
         **_settings_payload(conn),
@@ -241,6 +259,12 @@ def healthz():
                 "identity": inkbox.agent_id(),
                 "events_remembered": inkbox.seen_events(conn),
             },
+            "email": {
+                "door": "inkbox",
+                "mailbox": inkbox.mailbox(),
+                "wired": inkbox.mail_wired(),
+                "chat_replies": db.setting_bool(conn, "chat_replies"),
+            },
             "thanksgiving": db.setting_bool(conn, "thanksgiving_mode"),
         }
     finally:
@@ -301,6 +325,7 @@ def desk_add(
 def desk_settings(
     thanksgiving_mode: str = Form("0"),
     auto_send: str = Form("0"),
+    chat_replies: str = Form("0"),
     weekly_slices: int = Form(3),
     weekly_capacity_hours: float = Form(12.0),
     preapproved_categories: str = Form(""),
@@ -309,6 +334,7 @@ def desk_settings(
     try:
         db.set_setting(conn, "thanksgiving_mode", "1" if thanksgiving_mode in ("1", "on", "true") else "0")
         db.set_setting(conn, "auto_send", "1" if auto_send in ("1", "on", "true") else "0")
+        db.set_setting(conn, "chat_replies", "1" if chat_replies in ("1", "on", "true") else "0")
         db.set_setting(conn, "weekly_slices", max(1, int(weekly_slices)))
         db.set_setting(conn, "weekly_capacity_hours", max(0.5, float(weekly_capacity_hours)))
         db.set_setting(conn, "preapproved_categories", preapproved_categories.strip())
@@ -358,7 +384,12 @@ async def intake_manual(request: Request):
 
 @app.post("/api/webhooks/inkbox")
 async def webhook_inkbox(request: Request):
-    """Inkbox's `imessage.received` callback. Unsigned, so the envelope id is the guard."""
+    """Inkbox's callback for both of its channels. Unsigned, so the envelope id is the guard.
+
+    One subscription, one URL, two event types: `imessage.received` files a text and
+    `message.received` files mail. Anything else is acknowledged and dropped, because a
+    provider that retries an event we answer with an error keeps retrying it.
+    """
     payload = await _payload(request)
     envelope = str(payload.get("id") or "")
     event_type = str(payload.get("event_type") or "")
@@ -366,9 +397,14 @@ async def webhook_inkbox(request: Request):
     try:
         if not inkbox.remember_event(conn, envelope, event_type):
             return {"ok": True, "ignored": "already handled", "envelope": envelope}
-        claim = intake.from_inkbox(payload)
+        if event_type == "message.received":
+            claim = intake.from_email_inkbox(payload)
+        elif event_type == "imessage.received":
+            claim = intake.from_inkbox(payload)
+        else:
+            claim = None
         if claim is None:
-            return {"ok": True, "ignored": f"not an inbound text we file ({event_type or 'no event_type'})"}
+            return {"ok": True, "ignored": f"not a message we file ({event_type or 'no event_type'})"}
         return _record(conn, claim)
     finally:
         conn.close()
