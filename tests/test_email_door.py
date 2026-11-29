@@ -559,6 +559,171 @@ def test_a_long_ambiguous_question_falls_to_an_ask(client, conn, monkeypatch):
     assert seen == []
 
 
+# ---------------------------------------------------------------- mail that arrives forwarded
+
+
+GMAIL_FORWARD = """---------- Forwarded message ---------
+From: Ada Obi <ada@example.org>
+Date: Sat, 28 Nov 2026 at 18:02
+Subject: Deck for the board
+To: <tunde@example.com>
+
+Could you look over the deck before Thursday? It is nine slides and the
+numbers on page four are the ones I am unsure about.
+"""
+
+APPLE_FORWARD = """Begin forwarded message:
+
+From: Ada Obi <ada@example.org>
+Subject: Deck for the board
+Date: 28 November 2026 at 18:02:11 WAT
+To: tunde@example.com
+
+Could you look over the deck before Thursday? It is nine slides and the
+numbers on page four are the ones I am unsure about.
+"""
+
+
+def only_claimant_for(conn, handle: str):
+    return conn.execute("SELECT * FROM claimants WHERE handle = ?", (handle,)).fetchone()
+
+
+def test_a_gmail_forward_is_read_as_mail_from_the_original_sender(client, conn, monkeypatch):
+    sent_mail(monkeypatch)
+
+    response = client.post(
+        "/api/webhooks/inkbox",
+        json=mail(body=GMAIL_FORWARD, subject="Fwd: Deck for the board"),
+    )
+
+    assert response.json()["claim_id"]
+    claim = only_claim(conn)
+    assert claim["forwarded_by"] == SENDER
+    assert "nine slides" in claim["raw_text"]
+    assert "Forwarded message" not in claim["raw_text"]
+    assert claim["subject"] == "Deck for the board"
+    original = only_claimant_for(conn, "ada@example.org")
+    assert original is not None and original["display_name"] == "Ada Obi"
+    assert only_claimant_for(conn, SENDER) is None
+    assert claim["category"] == "review"
+
+
+def test_an_apple_forward_is_read_as_mail_from_the_original_sender(client, conn, monkeypatch):
+    sent_mail(monkeypatch)
+
+    client.post(
+        "/api/webhooks/inkbox",
+        json=mail(
+            body=APPLE_FORWARD,
+            subject="FW: Deck for the board",
+            envelope_id="evt_mail_21",
+            thread="thr_f1",
+            message_id="<CAF1x9r21@mail.example.com>",
+        ),
+    )
+
+    claim = only_claim(conn)
+    assert claim["forwarded_by"] == SENDER
+    assert only_claimant_for(conn, "ada@example.org") is not None
+    assert "nine slides" in claim["raw_text"]
+
+
+def test_a_forward_with_no_from_block_is_answered_as_the_forwarder(client, conn, monkeypatch):
+    sent_mail(monkeypatch)
+
+    client.post(
+        "/api/webhooks/inkbox",
+        json=mail(
+            body="---------- Forwarded message ---------\n\nnothing readable in here\n",
+            subject="Fwd: something",
+            envelope_id="evt_mail_31",
+            thread="thr_f2",
+            message_id="<CAF1x9r31@mail.example.com>",
+        ),
+    )
+
+    claim = only_claim(conn)
+    assert claim["forwarded_by"] == ""
+    assert only_claimant_for(conn, SENDER) is not None
+    assert claim_count(conn) == 1
+
+
+def test_the_same_sender_forwarding_twice_reuses_one_claimant(client, conn, monkeypatch):
+    sent_mail(monkeypatch)
+
+    for index, envelope in enumerate(("evt_mail_41", "evt_mail_42"), start=1):
+        client.post(
+            "/api/webhooks/inkbox",
+            json=mail(
+                body=GMAIL_FORWARD,
+                subject="Fwd: Deck for the board",
+                envelope_id=envelope,
+                thread=f"thr_f{index + 2}",
+                message_id=f"<CAF1x9r4{index}@mail.example.com>",
+            ),
+        )
+
+    assert claim_count(conn) == 1
+    reused = conn.execute(
+        "SELECT COUNT(*) AS n FROM claimants WHERE handle = ?", ("ada@example.org",)
+    ).fetchone()["n"]
+    assert reused == 1
+    claim = only_claim(conn)
+    assert claim["forwarded_by"] == SENDER
+    assert claim["status"] == "held"
+    thread = conn.execute(
+        "SELECT source, direction, body FROM claim_messages WHERE claim_id = ? ORDER BY id",
+        (claim["id"],),
+    ).fetchall()
+    assert len(thread) == 2
+    assert "nine slides" in thread[-1]["body"]
+
+
+def test_the_answer_to_a_forward_goes_to_the_original_sender(client, conn, monkeypatch):
+    seen = sent_mail(monkeypatch)
+
+    client.post(
+        "/api/webhooks/inkbox",
+        json=mail(body=GMAIL_FORWARD, subject="Fwd: Deck for the board"),
+    )
+    claim = only_claim(conn)
+
+    actions.decide(conn, claim["id"], "grant")
+
+    assert len(seen) == 1
+    assert seen[0]["payload"]["recipients"] == {"to": ["ada@example.org"]}
+
+
+def test_mail_that_was_not_forwarded_is_left_alone(client, conn, monkeypatch):
+    sent_mail(monkeypatch)
+
+    client.post("/api/webhooks/inkbox", json=mail(subject="Deck for the board"))
+
+    claim = only_claim(conn)
+    assert claim["forwarded_by"] == ""
+    assert claim["subject"] == "Deck for the board"
+    assert claim["raw_text"].startswith("Yes, Tuesday works for me.")
+
+
+def test_a_forward_shouted_in_the_body_is_still_answered_as_the_forwarder(client, conn, monkeypatch):
+    sent_mail(monkeypatch)
+
+    client.post(
+        "/api/webhooks/inkbox",
+        json=mail(
+            body="Yes, Tuesday works for me.\n\nFrom: someone@example.net\n",
+            subject="Re: lunch",
+            envelope_id="evt_mail_51",
+            thread="thr_f5",
+            message_id="<CAF1x9r51@mail.example.com>",
+        ),
+    )
+
+    claim = only_claim(conn)
+    assert claim["forwarded_by"] == ""
+    assert only_claimant_for(conn, SENDER) is not None
+
+
 # ---------------------------------------------------------------- the written answer
 
 

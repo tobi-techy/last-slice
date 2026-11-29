@@ -515,8 +515,8 @@ def ingest(
     cur = conn.execute(
         "INSERT INTO claims(claimant_id, source, raw_text, ask_summary, category, stake, score, "
         "factors, verdict, reason, draft_reply, status, public_label, subject, created_at, external_ref, "
-        "mail_message_id, thread_ref) "
-        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "mail_message_id, thread_ref, forwarded_by) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             claimant["id"],
             claim.source,
@@ -536,6 +536,7 @@ def ingest(
             claim.external_ref,
             claim.message_id,
             claim.thread_ref,
+            claim.forwarded_by,
         ),
     )
     conn.commit()
@@ -823,6 +824,7 @@ def claim_view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
         "ask_summary": row["ask_summary"],
         "raw_text": row["raw_text"],
         "subject": row["subject"],
+        "forwarded_by": row["forwarded_by"],
         "created_at": row["created_at"],
         "decided_at": row["decided_at"],
         "decided_by": row["decided_by"],

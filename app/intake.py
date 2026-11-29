@@ -12,6 +12,7 @@ scoring.py, which is the part that should be checked.
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -90,6 +91,7 @@ class Claim:
     conversation: str = ""
     message_id: str = ""
     thread_ref: str = ""
+    forwarded_by: str = ""
     raw: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -227,6 +229,115 @@ def strip_quotes(text: str) -> str:
     return clean_text("\n".join(kept))
 
 
+FORWARD_SUBJECT = re.compile(r"^\s*\[?\s*(?:fwd?|fw)\s*[:\]]", re.I)
+FORWARD_SEPARATOR = re.compile(
+    r"^\s*(?:-{2,}\s*forwarded message\s*-{2,}|begin forwarded message\s*:?)\s*$", re.I
+)
+FORWARD_FIELD = re.compile(r"^\s*(from|sent|date|subject|to|cc|reply-to)\s*:\s*(.*)$", re.I)
+
+
+@dataclass
+class Forwarded:
+    """The message a person put in front of us, rather than their own words."""
+
+    name: str
+    email: str
+    subject: str
+    body: str
+
+
+def _forward_headers(message: dict[str, Any]) -> dict[str, str]:
+    raw = message.get("headers")
+    found: dict[str, str] = {}
+    if isinstance(raw, dict):
+        found = {str(key).lower(): str(value) for key, value in raw.items()}
+    elif isinstance(raw, list):
+        for header in raw:
+            if isinstance(header, dict):
+                key = str(header.get("name") or header.get("key") or "")
+                if key:
+                    found[key.lower()] = str(header.get("value") or "")
+    return found
+
+
+def _forward_fields(body: str) -> tuple[dict[str, str], str] | None:
+    """The embedded header block and the original body underneath it."""
+    lines = (body or "").replace("\r\n", "\n").split("\n")
+    start = 0
+    for index, line in enumerate(lines):
+        if FORWARD_SEPARATOR.match(line):
+            start = index + 1
+            break
+    fields: dict[str, str] = {}
+    index = start
+    while index < len(lines):
+        line = lines[index]
+        match = FORWARD_FIELD.match(line)
+        if match:
+            fields[match.group(1).lower()] = match.group(2).strip()
+            index += 1
+            continue
+        if not line.strip():
+            index += 1
+            continue
+        break
+    if not fields.get("from"):
+        return None
+    return fields, "\n".join(lines[index:])
+
+
+def _looks_forwarded(
+    *, subject: str, body: str, headers: dict[str, str], sender_email: str
+) -> bool:
+    if FORWARD_SUBJECT.match(subject or ""):
+        return True
+    if any(FORWARD_SEPARATOR.match(line) for line in (body or "").split("\n")):
+        return True
+    if headers.get("x-forwarded-message-id") and headers.get("x-forwarded-for"):
+        return True
+    owner = os.environ.get("LAST_SLICE_OWNER_EMAIL", "").strip().lower()
+    return bool(owner) and owner == (sender_email or "").lower()
+
+
+def bare_subject(subject: str) -> str:
+    """A subject without the forwarding prefixes stacked in front of it."""
+    text = (subject or "").strip()
+    while FORWARD_SUBJECT.match(text):
+        text = text[FORWARD_SUBJECT.match(text).end() :].strip()
+    return text
+
+
+def parse_forward(
+    *, subject: str, body: str, message: dict[str, Any], sender_email: str
+) -> Forwarded | None:
+    """Who really wrote this, when the mail arrived as a forward.
+
+    A forward is mail somebody put in front of us, not mail from the person who
+    pressed send: scoring it against the forwarder's history would answer the wrong
+    person, so the original sender is pulled out of the embedded header block and
+    the ask is scored as theirs. Anything unreadable returns None, which keeps the
+    outer sender exactly as before.
+    """
+    headers = _forward_headers(message)
+    if not _looks_forwarded(
+        subject=subject, body=body, headers=headers, sender_email=sender_email
+    ):
+        return None
+    found = _forward_fields(body)
+    if found is None:
+        return None
+    fields, original = found
+    name, email = parse_address(fields.get("from") or "")
+    if not email or email.lower() == (inkbox.mailbox() or "").lower():
+        return None
+    return Forwarded(
+        name=name,
+        email=email,
+        subject=bare_subject(fields.get("subject") or "") or bare_subject(subject),
+        body=original,
+    )
+
+
 def from_email_inkbox(payload: dict[str, Any]) -> Claim | None:
     """An Inkbox 'message.received' webhook: mail into the mailbox the agent answers from.
 
@@ -252,6 +363,15 @@ def from_email_inkbox(payload: dict[str, Any]) -> Claim | None:
 
     subject = str(message.get("subject") or "").strip()
     raw_body = str(message.get("body") or "")
+    forwarded = parse_forward(
+        subject=subject, body=raw_body, message=message, sender_email=email
+    )
+    forwarder = email if forwarded is not None else ""
+    if forwarded is not None:
+        name, email = forwarded.name or prettify(forwarded.email), forwarded.email
+        subject = forwarded.subject
+        raw_body = forwarded.body or raw_body
+
     body = strip_quotes(raw_body)
     if not body.strip():
         # A body of nothing but quotes is still a reply: fall back to the snippet
@@ -261,7 +381,7 @@ def from_email_inkbox(payload: dict[str, Any]) -> Claim | None:
         return None
 
     contacts = data.get("contacts")
-    if isinstance(contacts, list):
+    if isinstance(contacts, list) and not forwarder:
         for contact in contacts:
             if isinstance(contact, dict) and str(contact.get("bucket") or "") == "from":
                 name = str(contact.get("name") or "").strip() or name
@@ -274,6 +394,7 @@ def from_email_inkbox(payload: dict[str, Any]) -> Claim | None:
         name=name or prettify(email),
         email=email,
         handle=email,
+        forwarded_by=forwarder,
         subject=subject,
         external_ref=f"inkbox:{envelope}" if envelope else "",
         message_id=str(message.get("message_id") or "").strip(),
@@ -282,6 +403,7 @@ def from_email_inkbox(payload: dict[str, Any]) -> Claim | None:
             "mailbox_id": str(message.get("mailbox_id") or ""),
             "body_state": str(message.get("body_state") or ""),
             "has_attachments": bool(message.get("has_attachments")),
+            "forwarded_by": forwarder,
         },
     )
 

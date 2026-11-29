@@ -123,7 +123,11 @@ CREATE TABLE IF NOT EXISTS claim_messages (
 CREATE INDEX IF NOT EXISTS idx_claim_messages_claim ON claim_messages(claim_id);
 """
 
-MIGRATIONS: list[str] = [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4]
+SCHEMA_V5 = """
+ALTER TABLE claims ADD COLUMN forwarded_by TEXT NOT NULL DEFAULT '';
+"""
+
+MIGRATIONS: list[str] = [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5]
 
 
 def data_dir() -> pathlib.Path:
