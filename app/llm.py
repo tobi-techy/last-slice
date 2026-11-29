@@ -159,8 +159,14 @@ def complete(
     tier: str = "main",
     max_tokens: int = 220,
     temperature: float = 0.7,
+    timeout: float = TIMEOUT,
+    attempts: int = ATTEMPTS,
 ) -> str | None:
-    """One completion, one retry, then silence."""
+    """One completion, one retry, then silence.
+
+    ``timeout`` and ``attempts`` are for callers that cannot afford the full retry
+    window, such as an aside that may simply be skipped.
+    """
     if not wired():
         return None
     body = {
@@ -172,11 +178,11 @@ def complete(
             {"role": "user", "content": prompt},
         ],
     }
-    for attempt in range(1, ATTEMPTS + 1):
-        answer = _text(_http("POST", chat_url(), body, headers(), timeout=TIMEOUT))
+    for attempt in range(1, max(1, attempts) + 1):
+        answer = _text(_http("POST", chat_url(), body, headers(), timeout=timeout))
         if answer:
             return answer
-        log.info("llm: %s tier came back empty (attempt %s/%s)", tier, attempt, ATTEMPTS)
+        log.info("llm: %s tier came back empty (attempt %s/%s)", tier, attempt, attempts)
     return None
 
 

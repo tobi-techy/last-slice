@@ -20,7 +20,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from . import actions, claimants, connectors, db, inkbox, intake, llm, scoring, voice
+from . import actions, agents, claimants, connectors, db, inkbox, intake, llm, scoring, voice
 from . import __version__
 
 log = logging.getLogger("lastslice")
@@ -213,6 +213,7 @@ def ledger_page(request: Request):
             "request": request,
             "entries": entries,
             "stats": actions.stats(conn),
+            "agents": agents.count(conn),
             "week": actions.week(conn),
             "version": __version__,
             "thanksgiving": db.setting_bool(conn, "thanksgiving_mode"),
@@ -233,6 +234,7 @@ def ledger_json(since: int = 0):
             "version": actions.ledger_version(conn),
             "entries": entries,
             "stats": actions.stats(conn),
+            "agents": agents.count(conn),
             "week": actions.week(conn),
             "thanksgiving": db.setting_bool(conn, "thanksgiving_mode"),
         }
@@ -249,6 +251,7 @@ def healthz():
             "version": __version__,
             "data": str(db.db_path()),
             "stats": actions.stats(conn),
+            "agents": agents.count(conn),
             "week": actions.week(conn),
             "connectors": connectors.status(),
             "llm": llm.mode(),

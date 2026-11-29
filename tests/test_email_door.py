@@ -427,9 +427,9 @@ def test_a_signature_question_with_a_ledger_question_answers_both(client, conn, 
     assert claim["status"] == "chatted"
     reply = claim["draft_reply"]
     assert reply.startswith("Hi Tunde. I'm Last Slice")
-    assert "verdicts came back no" in reply
+    assert "Your one ask came back no." in reply
     assert reason in reply
-    assert reply.index("I'm Last Slice") < reply.index("verdicts came back no")
+    assert reply.index("I'm Last Slice") < reply.index("came back no")
     assert ledger_count(conn) == 1
     assert len(seen) == 2
     assert seen[-1]["payload"]["body_text"] == reply
@@ -439,8 +439,13 @@ def test_a_signature_question_with_a_ledger_question_answers_both(client, conn, 
 def test_a_handle_is_never_greeted_by_name(handle):
     line = voice.chat_line(
         name=handle,
-        week={"slices_left": 1, "slices_per_week": 2},
-        open_claims=1,
+        agent={
+            "week": {"slices_left": 1, "slices_per_week": 2},
+            "made": 0,
+            "granted": 0,
+            "denied": 0,
+            "waiting": 1,
+        },
         topics=("status",),
     )
 
@@ -812,36 +817,45 @@ def test_an_identity_answer_may_run_past_the_short_budget(client, conn, monkeypa
 def test_a_chat_answer_is_asked_of_the_cheap_tier(client, conn, monkeypatch):
     sent_mail(monkeypatch)
     monkeypatch.setattr(llm, "wired", lambda: True)
-    asked: dict = {}
+    asked: list = []
 
     def gateway(method, url, payload=None, headers=None, **kwargs):
-        asked.update(payload)
+        asked.append(dict(payload or {}))
         return {"choices": [{"message": {"content": "Nothing asked, nothing spent."}}]}
 
     monkeypatch.setattr(llm, "_http", gateway)
 
     client.post("/api/webhooks/inkbox", json=mail(body="who are you?", subject="You"))
 
-    assert asked["model"] == llm.cheap_model()
-    assert asked["max_tokens"] == voice.CHAT_MAX_TOKENS
+    # The answer is asked for first, and the agent's note on the person is written after
+    # it on its own small budget, so the first call is the one the conversation reads.
+    answer = asked[0]
+    assert answer["model"] == llm.cheap_model()
+    assert answer["max_tokens"] == voice.CHAT_MAX_TOKENS
+    assert all(call["model"] == llm.cheap_model() for call in asked)
 
 
 def test_the_template_speaks_in_the_same_voice():
-    week = {"slices_left": 1, "slices_per_week": 3, "capacity_hours": 6, "hours_committed": 1}
-    ledger = {"total": 11, "denied": 3, "last": "Ada is a stranger."}
-    line = lambda topics: voice.chat_line(  # noqa: E731
-        name="Tobi", week=week, open_claims=7, topics=topics, ledger=ledger
-    )
+    agent = {
+        "week": {"slices_left": 1, "slices_per_week": 3, "capacity_hours": 6, "hours_committed": 1},
+        "made": 11,
+        "granted": 8,
+        "denied": 3,
+        "waiting": 7,
+        "newest_refusal": "Ada is a stranger.",
+    }
+    line = lambda topics: voice.chat_line(name="Tobi", agent=agent, topics=topics)  # noqa: E731
 
     assert line(("identity",)) == (
         "Hi Tobi. I'm Last Slice — I decide what a week has room for, and every verdict goes "
         "public with the name off."
     )
     assert line(("budget",)) == "Hi Tobi. One slice left this week."
-    assert line(("status",)) == "Hi Tobi. Seven asks waiting on you."
+    assert line(("status",)) == "Hi Tobi. Seven of your asks are waiting on me."
     assert line(("identity", "ledger")) == (
         "Hi Tobi. I'm Last Slice — I decide what a week has room for, and every verdict goes "
-        "public with the name off. Three of eleven verdicts came back no. Newest: Ada is a stranger."
+        "public with the name off. Three of your eleven asks came back no. "
+        "The last one I turned down for you: Ada is a stranger."
     )
 
 
@@ -877,7 +891,7 @@ def test_an_unwired_gateway_still_answers(client, conn, monkeypatch):
     assert claim["status"] == "chatted"
 
 
-def test_that_sentence_from_a_number_answers_identity_first_with_the_deny_count(client, conn, monkeypatch):
+def test_a_number_with_no_history_is_told_the_ledger_holds_nothing_of_theirs(client, conn, monkeypatch):
     sent_mail(monkeypatch)
     monkeypatch.setattr(llm, "wired", lambda: False)
     phone = "+2349164904178"
@@ -912,8 +926,12 @@ def test_that_sentence_from_a_number_answers_identity_first_with_the_deny_count(
     assert response.json()["kind"] == "chat"
     reply = only_claim(conn)["draft_reply"]
     assert reply.startswith("Hi. I'm Last Slice")
-    assert "Three of eleven verdicts came back no" in reply
-    assert reply.index("I'm Last Slice") < reply.index("came back no")
+    assert "Nothing of yours on my ledger yet." in reply
+    assert reply.index("I'm Last Slice") < reply.index("Nothing of yours")
+    # Eleven verdicts sit on the ledger and not one of them is theirs to hear about.
+    assert "verdicts came back" not in reply
+    assert "neighbour" not in reply.lower()
+    assert "Reason number" not in reply
     assert phone not in reply
     assert "@" not in reply
 

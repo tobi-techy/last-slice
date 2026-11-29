@@ -127,7 +127,21 @@ SCHEMA_V5 = """
 ALTER TABLE claims ADD COLUMN forwarded_by TEXT NOT NULL DEFAULT '';
 """
 
-MIGRATIONS: list[str] = [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5]
+# One row per claimant: the agent that belongs to that number, with its own short
+# read of the person and how many turns it has taken. A new table rather than a
+# column, so it lands on the live database without touching a populated claims
+# table, and `IF NOT EXISTS` keeps the migration safe to run twice.
+SCHEMA_V6 = """
+CREATE TABLE IF NOT EXISTS claimant_agents (
+    id              INTEGER PRIMARY KEY,
+    claimant_id     INTEGER NOT NULL UNIQUE REFERENCES claimants(id) ON DELETE CASCADE,
+    read            TEXT    NOT NULL DEFAULT '',
+    updated_at      TEXT    NOT NULL DEFAULT '',
+    turns           INTEGER NOT NULL DEFAULT 0
+);
+"""
+
+MIGRATIONS: list[str] = [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6]
 
 
 def data_dir() -> pathlib.Path:
