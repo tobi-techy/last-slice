@@ -466,9 +466,13 @@ def test_a_hello_gets_a_hello_and_no_ledger_paragraph(client, conn, monkeypatch)
     assert reply.startswith("Hi Tunde.")
     assert "ledger" not in reply
     assert "Last Slice" not in reply
-    assert "slice" not in reply
     assert "waiting" not in reply
-    assert reply == "Hi Tunde. Nothing from you today — what do you need?"
+    assert "what do you need" not in reply
+    assert reply == (
+        "Hi Tunde. Nothing to decide, so nothing taken. "
+        "All three slices are still open, and this costs you none of it. "
+        "That's the whole read."
+    )
     assert ledger_count(conn) == 0
 
 

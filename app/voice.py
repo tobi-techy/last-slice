@@ -445,8 +445,9 @@ def chat_line(*, name: str, agent: dict, topics: tuple[str, ...] = ()) -> str:
     carrying an invented figure would be worse than no reply at all. ``topics`` holds
     everything the message actually asked about, and each one is answered: somebody
     asking who this is *and* what they got turned down hears both, rather than whichever
-    rule happened to match first. One figure a topic, and a bare hello gets a hello
-    rather than the state of the week.
+    rule happened to match first. One figure a topic, and a message that asks for
+    nothing — a hello, a thank you — is answered as an instinct: nothing was decided,
+    so nothing was taken, the week is what it is, and that costs nothing.
     """
     first = greet_name(name)
     opener = f"Hi {first}" if first else "Hi"
@@ -495,7 +496,22 @@ def chat_line(*, name: str, agent: dict, topics: tuple[str, ...] = ()) -> str:
         else:
             parts.append(f"{_small(waiting).capitalize()} of your asks are waiting on me.")
     if not parts:
-        return f"{opener}. Nothing from you today — what do you need?"
+        # A hello, or a thank you. Smalltalk is answered as an instinct, not with a
+        # question back: nothing was decided, so nothing was taken, the week is where
+        # it is, and that costs nothing. Asking "what do you need?" turns the agent
+        # into a helpdesk, which is the one thing it is not.
+        if left <= 0:
+            where = "The week is full"
+        elif left == 1:
+            where = "You're at one slice left"
+        elif total and left >= total:
+            where = f"All {_small(total)} slices are still open"
+        else:
+            where = f"You're at {_small(left)} slices left"
+        return (
+            f"{opener}. Nothing to decide, so nothing taken. "
+            f"{where}, and this costs you none of it. That's the whole read."
+        )
     body = f"{opener}. " + " ".join(parts)
     limit = CHAT_ANSWER_WORDS_WITH_IDENTITY if "identity" in topics else CHAT_ANSWER_WORDS
     if detail_at is not None and len(body.split()) > limit:

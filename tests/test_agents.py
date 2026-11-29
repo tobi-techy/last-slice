@@ -10,6 +10,7 @@ ask the same question with the model unavailable.
 from __future__ import annotations
 
 import html
+import re
 import sqlite3
 
 import pytest
@@ -281,3 +282,38 @@ def test_a_decision_grows_that_persons_agent_and_nobody_elses(client, conn, monk
     assert len(rows) == 1
     assert rows[0]["read"] == "Ada asked for the deck and was turned down."
     assert rows[0]["turns"] == 1
+
+
+def test_a_thanks_is_answered_like_an_instinct_and_not_a_helpdesk(conn):
+    ada = _claimant(conn, "Ada Nwosu", handle="+10000000001", relationship="friend")
+    db.set_setting(conn, "weekly_slices", "2")
+    _decided(conn, ada["id"], "sent", "Ada got the review in the end.")
+
+    view = agents.view(conn, ada)
+    answer = voice.chat_line(name=ada["display_name"], agent=view, topics=())
+
+    assert answer == (
+        "Hi Ada. Nothing to decide, so nothing taken. "
+        "You're at one slice left, and this costs you none of it. That's the whole read."
+    )
+    assert "what do you need" not in answer
+    # The floor the owner judges on: a thank-you, with no model, still sounds like a person.
+    assert (
+        voice.chat_answer(question="thanks, appreciate it", name=ada["display_name"], agent=view)
+        == answer
+    )
+
+
+def test_a_full_week_is_said_flatly_in_smalltalk(conn):
+    ada = _claimant(conn, "Ada Nwosu", handle="+10000000001")
+    db.set_setting(conn, "weekly_slices", "1")
+    _decided(conn, ada["id"], "sent", "Ada got the review in the end.")
+
+    answer = voice.chat_line(name=ada["display_name"], agent=agents.view(conn, ada), topics=())
+
+    assert "Nothing to decide, so nothing taken." in answer
+    assert "The week is full" in answer
+    assert "That's the whole read." in answer
+    # Every number in the sentence is one of this agent's own figures.
+    _, allowed = agents.figures(agents.view(conn, ada))
+    assert {int(number) for number in re.findall(r"\d+", answer)} <= allowed
