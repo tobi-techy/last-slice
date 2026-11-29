@@ -10,6 +10,7 @@ failure that costs somebody their evening is auto-answering a request for time.
 from __future__ import annotations
 
 import json
+import re
 
 import httpx
 import pytest
@@ -303,12 +304,11 @@ def test_a_greeting_quotes_only_the_apps_own_numbers(client, conn, monkeypatch):
     client.post("/api/webhooks/inkbox", json=mail(body="Hey, hope your week is going well.", subject="Hey"))
 
     claim = only_claim(conn)
-    current = actions.week(conn)
     weeks = actions.stats(conn)
-    left = int(current.get("slices_left", 0) or 0)
-    assert str(left) in claim["draft_reply"]
-    assert str(weeks.get("chatted", 0)) not in claim["draft_reply"]
-    assert "\n" not in claim["draft_reply"]
+    reply = claim["draft_reply"]
+    assert not re.search(r"\d", reply)
+    assert str(weeks.get("chatted", 0)) != reply.split(".")[-2].strip()
+    assert "\n" not in reply
 
 
 def test_chat_replies_switched_off_holds_the_greeting(client, conn, monkeypatch):
@@ -427,9 +427,9 @@ def test_a_signature_question_with_a_ledger_question_answers_both(client, conn, 
     assert claim["status"] == "chatted"
     reply = claim["draft_reply"]
     assert reply.startswith("Hi Tunde. I'm Last Slice")
-    assert "ledger" in reply
+    assert "verdicts came back no" in reply
     assert reason in reply
-    assert reply.index("I'm Last Slice") < reply.index("so far came back as a no")
+    assert reply.index("I'm Last Slice") < reply.index("verdicts came back no")
     assert ledger_count(conn) == 1
     assert len(seen) == 2
     assert seen[-1]["payload"]["body_text"] == reply
@@ -461,6 +461,9 @@ def test_a_hello_gets_a_hello_and_no_ledger_paragraph(client, conn, monkeypatch)
     assert reply.startswith("Hi Tunde.")
     assert "ledger" not in reply
     assert "Last Slice" not in reply
+    assert "slice" not in reply
+    assert "waiting" not in reply
+    assert reply == "Hi Tunde. Nothing from you today — what do you need?"
     assert ledger_count(conn) == 0
 
 
@@ -517,8 +520,8 @@ def test_the_ledger_answer_quotes_a_refusal_not_a_later_yes(client, conn, monkey
         ("what do you do, exactly", "Last Slice"),
         ("are you a bot or a person", "Last Slice"),
         ("how many slices are left this week", "slice"),
-        ("what is my budget for the week", "hours"),
-        ("how many hours are left this week", "hours"),
+        ("what is my budget for the week", "slice"),
+        ("how many hours are left this week", "slice"),
         ("anything waiting on me right now", "waiting"),
         ("what's pending?", "waiting"),
     ],
@@ -754,12 +757,92 @@ def test_a_chat_answer_is_written_by_the_model_in_its_own_voice(client, conn, mo
     claim = only_claim(conn)
     assert claim["draft_reply"] == "I'm Last Slice. One slice is left this week and two asks are waiting on me."
     assert claim["status"] == "chatted"
-    assert seen["tier"] == "main"
+    assert seen["tier"] == "cheap"
     assert seen["temperature"] == pytest.approx(0.6)
     assert seen["max_tokens"] == voice.CHAT_MAX_TOKENS
     assert "slices left this week:" in seen["system"]
     assert "who are you?" in seen["prompt"]
     assert ledger_count(conn) == 0
+
+
+def test_an_answer_cut_off_mid_clause_is_thrown_away(client, conn, monkeypatch):
+    sent_mail(monkeypatch)
+    monkeypatch.setattr(llm, "wired", lambda: True)
+    monkeypatch.setattr(
+        llm, "complete", lambda *a, **k: "Nothing asked, nothing spent, which is my favourite kind of"
+    )
+
+    response = client.post("/api/webhooks/inkbox", json=mail(body="thanks, appreciate it", subject="Thanks"))
+
+    assert response.json()["kind"] == "chat"
+    reply = only_claim(conn)["draft_reply"]
+    assert "favourite" not in reply
+    assert reply.startswith("Hi Tunde. ")
+
+
+def test_an_answer_that_finishes_its_sentence_is_kept(client, conn, monkeypatch):
+    sent_mail(monkeypatch)
+    monkeypatch.setattr(llm, "wired", lambda: True)
+    monkeypatch.setattr(
+        llm, "complete", lambda *a, **k: "Nothing asked, nothing spent. My favourite kind of week."
+    )
+
+    client.post("/api/webhooks/inkbox", json=mail(body="thanks, appreciate it", subject="Thanks"))
+
+    assert only_claim(conn)["draft_reply"] == "Nothing asked, nothing spent. My favourite kind of week."
+
+
+def test_an_identity_answer_may_run_past_the_short_budget(client, conn, monkeypatch):
+    sent_mail(monkeypatch)
+    monkeypatch.setattr(llm, "wired", lambda: True)
+    longer = (
+        "I'm Last Slice. I decide what a week has room for and I say no out loud when the week "
+        "is already spoken for. Guarding the last slice is the whole job, and the ledger keeps "
+        "me honest about it, names off, one verdict at a time, because a promise I cannot keep "
+        "is worse than a refusal you can plan around."
+    )
+    assert voice.CHAT_ANSWER_WORDS < len(longer.split()) <= voice.CHAT_ANSWER_WORDS_WITH_IDENTITY
+    monkeypatch.setattr(llm, "complete", lambda *a, **k: longer)
+
+    client.post("/api/webhooks/inkbox", json=mail(body="who are you?", subject="You"))
+
+    assert only_claim(conn)["draft_reply"] == longer
+
+
+def test_a_chat_answer_is_asked_of_the_cheap_tier(client, conn, monkeypatch):
+    sent_mail(monkeypatch)
+    monkeypatch.setattr(llm, "wired", lambda: True)
+    asked: dict = {}
+
+    def gateway(method, url, payload=None, headers=None, **kwargs):
+        asked.update(payload)
+        return {"choices": [{"message": {"content": "Nothing asked, nothing spent."}}]}
+
+    monkeypatch.setattr(llm, "_http", gateway)
+
+    client.post("/api/webhooks/inkbox", json=mail(body="who are you?", subject="You"))
+
+    assert asked["model"] == llm.cheap_model()
+    assert asked["max_tokens"] == voice.CHAT_MAX_TOKENS
+
+
+def test_the_template_speaks_in_the_same_voice():
+    week = {"slices_left": 1, "slices_per_week": 3, "capacity_hours": 6, "hours_committed": 1}
+    ledger = {"total": 11, "denied": 3, "last": "Ada is a stranger."}
+    line = lambda topics: voice.chat_line(  # noqa: E731
+        name="Tobi", week=week, open_claims=7, topics=topics, ledger=ledger
+    )
+
+    assert line(("identity",)) == (
+        "Hi Tobi. I'm Last Slice — I decide what a week has room for, and every verdict goes "
+        "public with the name off."
+    )
+    assert line(("budget",)) == "Hi Tobi. One slice left this week."
+    assert line(("status",)) == "Hi Tobi. Seven asks waiting on you."
+    assert line(("identity", "ledger")) == (
+        "Hi Tobi. I'm Last Slice — I decide what a week has room for, and every verdict goes "
+        "public with the name off. Three of eleven verdicts came back no. Newest: Ada is a stranger."
+    )
 
 
 def test_an_answer_that_invents_a_number_is_thrown_away(client, conn, monkeypatch):
@@ -829,8 +912,8 @@ def test_that_sentence_from_a_number_answers_identity_first_with_the_deny_count(
     assert response.json()["kind"] == "chat"
     reply = only_claim(conn)["draft_reply"]
     assert reply.startswith("Hi. I'm Last Slice")
-    assert "3 of the 11 verdicts" in reply
-    assert reply.index("I'm Last Slice") < reply.index("came back as a no")
+    assert "Three of eleven verdicts came back no" in reply
+    assert reply.index("I'm Last Slice") < reply.index("came back no")
     assert phone not in reply
     assert "@" not in reply
 
