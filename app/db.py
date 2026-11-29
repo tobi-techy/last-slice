@@ -19,6 +19,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "weekly_capacity_hours": "12",
     "preapproved_categories": "",
     "auto_send": "0",
+    "chat_replies": "1",
 }
 
 SCHEMA_V1 = """
@@ -106,7 +107,27 @@ CREATE TABLE IF NOT EXISTS imessage_events (
 );
 """
 
-MIGRATIONS: list[str] = [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3]
+SCHEMA_V4 = """
+ALTER TABLE claims ADD COLUMN mail_message_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE claims ADD COLUMN thread_ref TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS claim_messages (
+    id              INTEGER PRIMARY KEY,
+    claim_id        INTEGER NOT NULL REFERENCES claims(id) ON DELETE CASCADE,
+    source          TEXT    NOT NULL DEFAULT '',
+    direction       TEXT    NOT NULL DEFAULT 'in',
+    body            TEXT    NOT NULL DEFAULT '',
+    created_at      TEXT    NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_claim_messages_claim ON claim_messages(claim_id);
+"""
+
+SCHEMA_V5 = """
+ALTER TABLE claims ADD COLUMN forwarded_by TEXT NOT NULL DEFAULT '';
+"""
+
+MIGRATIONS: list[str] = [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5]
 
 
 def data_dir() -> pathlib.Path:

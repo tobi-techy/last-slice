@@ -15,8 +15,8 @@ Built for [Fly.io Hacksgiving](https://fly.io/hacksgiving/).
 ## The loop
 
 1. **A door opens.** An ask arrives by email webhook, a Slack event, a GitHub
-   issue comment, an iMessage through Inkbox, or the desk's own form. Five doors,
-   one record.
+   issue comment, an iMessage through Inkbox, mail through that same Inkbox
+   mailbox, or the desk's own form. Six doors, one record.
 2. **The agent scores it.** Relationship, history with you, upside, and this
    week's remaining capacity, weighted and then shrunk by scarcity.
 3. **It drafts the reply.** Template voice by default: short, warm, unambiguous.
@@ -157,7 +157,7 @@ Last Slice to work; each one only adds a door.
 | `POST /api/intake/slack` | A Slack `event_callback` carrying a message. |
 | `POST /api/intake/github` | A GitHub issue comment. |
 | `POST /api/intake/manual` | `{name, text, relationship?}` for scripts and the demo. |
-| `POST /api/webhooks/inkbox` | An Inkbox `imessage.received` webhook. A replay of the same envelope is a 200 no-op. |
+| `POST /api/webhooks/inkbox` | An Inkbox `imessage.received` or `message.received` webhook. A replay of the same envelope is a 200 no-op. |
 | `GET /healthz` | Counts, the week's budget, and which doors are wired. |
 
 Intake routes require `X-Last-Slice-Token` when `LAST_SLICE_TOKEN` is set. `/` and
@@ -177,9 +177,10 @@ changes even when their relationship does.
 
 Verified on this machine, with the command in the repository history:
 
-- `pytest -q` passes — 124 tests over schema, scoring, identity, intake, voice,
-  ledger anonymity, the desk's decisions, the iMessage door, and the connector,
-  memory, and model layers against mocked transports.
+- `pytest -q` passes — 156 tests over schema, scoring, identity, intake, voice,
+  ledger anonymity, the desk's decisions, the iMessage and email doors, the
+  chat/ask classifier, and the connector, memory, and model layers against mocked
+  transports.
 - `./scripts/seed.py` and `BASE_URL=… ./scripts/demo.sh` run clean end to end
   against a live uvicorn on the same code.
 - `./deploy/sprite.sh --dry-run` prints the exact commands, and the deploy path
@@ -224,6 +225,65 @@ the only case that reads `INKBOX_API_KEY`. `INKBOX_AGENT_ID` names the identity
 that owns the number, `INKBOX_OWN_NUMBERS` lists any other number that is us, and
 `LAST_SLICE_PUBLIC_URL` is the ledger a stranger is pointed at. All of them show
 up under `imessage` on `/healthz`.
+
+## The email door
+
+The same Inkbox identity that owns the number owns a mailbox, so a mail and a text
+are one account and one webhook URL. A `message.received` envelope becomes a claim
+with `source = "email"`, and the agent answers from the address the ask was sent
+to:
+
+    POST {INKBOX_BASE_URL}/mail/mailboxes/{mailbox}/messages
+    {"recipients": {"to": ["…"]}, "subject": "Re: …", "body_text": "…",
+     "in_reply_to_message_id": "<CAF1x9r2@mail.example.com>"}
+
+Two envelope fields do the threading: the RFC 5322 `message_id` is quoted back as
+`in_reply_to_message_id`, so the reply lands inside the conversation instead of
+arriving beside it, and `thread_id` is stored on the claim as `thread_ref`. A reply
+in a thread that still has an open card is appended to that card rather than filed
+as a second ask, and a reply after the decision is a new ask, because the first one
+has already been answered. A subject that comes back as `RE: RE:` is matched on the
+bare subject when the thread id changes.
+
+Mail arrives with the whole previous conversation quoted underneath it, and scoring
+that text reads the same sentence twice and calls it a new ask. Everything from the
+first quote marker or signature delimiter down is cut before anything is scored;
+`strip_quotes` is the whole of that rule, and it is why a one-line "Tuesday works"
+scores as a tiny favour and not as Friday's urgent deadline. Outbound echoes, our
+own address, and every event type that is not inbound mail are a 200 no-op, and the
+envelope id makes a replay free.
+
+`INKBOX_MAILBOX` names the address (`slice-ai@inkboxmail.com` by default), and it
+shows up under `email` on `/healthz` beside `wired` and `chat_replies`.
+
+## Not every message is an ask
+
+"Hoping the week is going well" is not a decision, and holding it for a human costs
+a slice of attention for nothing. A message is classified before it is scored, and
+only a `chat` one is answered immediately, in the thread it came from, without a
+desk click. The rules run cheapest first and every one of them leans towards `ask`:
+
+- the `chat_replies` setting is on (the desk has a checkbox for it),
+- the text is under 60 words and carries no marker that asks for something to be
+  done (`can you`, `please`, `deadline`, and the rest of `actions.ACTION_MARKERS`);
+  the softer ones — a bare `?`, `hours`, `budget` — only count once no topic rule
+  has claimed the message,
+- the keyword scorer filed it as no more than a favour,
+- the message asks about the agent itself, the ledger, the budget, or the queue
+  (`CHAT_TOPICS`), matched anywhere in the text rather than at the first word,
+  and is answered from live state,
+- a greeting pattern matches, or the cheap-tier model says so.
+
+Anything else, including a silent model, is an ask and waits for a person. A chat
+claim is stored with status `chatted` and a line of conversation, but it never
+reaches `_finish` and never publishes a ledger row: nothing was granted, refused,
+or spent, so a public row would be a fiction. Its reply can only quote numbers from
+this app's own state — the week's remaining slices and hours, the size of the
+queue, and the ledger's count of yes and no with its most recent reason.
+
+A chat that arrives inside a thread that already has an open card is appended to
+that card and gets no conversational reply, because the human is about to answer
+there anyway.
 
 ## Doors that need more than a key
 

@@ -41,6 +41,22 @@
         <li class="mono tiny dim">No decisions yet.</li>
         {% endfor %}
       </ul>
+
+      <div class="section-head spaced">
+        <h2>Answered in the thread</h2>
+        <span class="mono tiny dim">{{ stats.chatted }} without a decision</span>
+      </div>
+      <ul class="recent">
+        {% for c in chats %}
+        <li>
+          <span class="who">{{ c.name }}</span>
+          <span class="mono tiny dim">{% if c.source == 'imessage' %}iMessage{% else %}{{ c.source }}{% endif %} &middot; {{ c.created_at|clock }}</span>
+          <span class="mono tiny {% if c.reply_status == 'sent' %}ok{% else %}no{% endif %}">{{ c.ask_summary|truncate(64, True, '…') }}</span>
+        </li>
+        {% else %}
+        <li class="mono tiny dim">Nothing answered on its own yet.</li>
+        {% endfor %}
+      </ul>
     </div>
 
     <aside class="rail">
@@ -74,6 +90,7 @@
         <form method="post" action="/desk/settings" class="stack">
           <label class="check"><input type="checkbox" name="thanksgiving_mode" value="1"{% if thanksgiving %} checked{% endif %}> <span>Thanksgiving Mode</span></label>
           <label class="check"><input type="checkbox" name="auto_send" value="1"{% if auto_send %} checked{% endif %}> <span>It refuses without me</span></label>
+          <label class="check"><input type="checkbox" name="chat_replies" value="1"{% if chat_replies %} checked{% endif %}> <span>It answers hellos itself</span></label>
           <label class="field"><span class="mono tiny dim">slices a week</span><input type="number" name="weekly_slices" min="1" max="20" value="{{ week.slices_per_week }}"></label>
           <label class="field"><span class="mono tiny dim">hours a week</span><input type="number" name="weekly_capacity_hours" min="0.5" step="0.5" value="{{ week.capacity_hours }}"></label>
           <label class="field"><span class="mono tiny dim">auto-grant categories</span><input type="text" name="preapproved_categories" value="{{ preapproved|join(', ') }}"></label>

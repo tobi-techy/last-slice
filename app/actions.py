@@ -16,7 +16,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sqlite3
+from datetime import timedelta
 from typing import Any
 
 from . import claimants, connectors, db, inkbox, llm, scoring, vectors, voice
@@ -28,10 +30,83 @@ HOLD = "held"
 SENT = "sent"
 AUTO_GRANTED = "auto_granted"
 DENIED = "denied"
+CHATTED = "chatted"
 GRANTED_STATUSES = (SENT, AUTO_GRANTED)
 DECIDED_STATUSES = (SENT, AUTO_GRANTED, DENIED)
 
 ACTIONS = ("send", "grant", "refuse")
+
+CHAT_REASON = "Not an ask: answered in the thread, and no slice spent on it."
+
+CHAT_MAX_WORDS = 60
+
+CHAT_PATTERNS = re.compile(
+    r"^\s*(hi|hey|hello|yo|morning|good morning|good afternoon|good evening|"
+    r"how are you|how are things|how's it going|hope you|hope all|long time|"
+    r"thanks|thank you|thx|ty|cheers|appreciate it|much appreciated|"
+    r"got it|sounds good|no worries|no rush|all good|perfect|great|cool|nice|"
+    r"congrats|congratulations|well done|lovely|good to hear|"
+    r"happy (birthday|holidays|thanksgiving|new year)|merry christmas|"
+    r"just checking in|checking in|good luck|see you|talk soon|bye)\b",
+    re.I,
+)
+
+# A request for action, loud enough to stop the conversation before any topic rule
+# gets a look: "can you tell me what's on the ledger" is an ask about the ledger.
+ACTION_MARKERS = re.compile(
+    r"\b(can|could|would|will) you\b"
+    r"|\b(are|do) you (able|free|available|happy|okay|ok|interested|open|willing|mind|think|have)\b"
+    r"|\b(please|pls|plz)\b|\bneed\b|\bwanted\b|\basking\b|\bwondering\b|\bquestion\b"
+    r"|\bthoughts\b|\badvice\b|\breview\b|\bhelp\b|\bsend\b|\bshare\b|\bjoin\b"
+    r"|\bmeet\b|\bcall\b|\bbook\b|\bdeadline\b|\bby (monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b"
+    r"|\bintro\b|\binvoice\b|\bpay\b|\bdollars?\b|\bminutes?\b"
+    r"|\bslot\b|\bavailable\b|\bfree on\b|\bwhat time\b|\bwhen (can|could|are|do)\b",
+    re.I,
+)
+
+# The same markers plus the softer words and a bare question mark, which only count
+# once no topic rule has claimed the message.
+REQUEST_MARKERS = re.compile(ACTION_MARKERS.pattern + r"|\bhours?\b|\bbudget\b|\?", re.I)
+
+CHAT_TOPICS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "ledger",
+        re.compile(
+            r"\bturn(ed|ing)? (it )?(down|away)\b|\bsaid no to\b|\bsay no to\b"
+            r"|\bledger\b|\brefus(e|ed|ing)\b|\bturned down\b",
+            re.I,
+        ),
+    ),
+    (
+        "budget",
+        re.compile(
+            r"\bhow many slices\b|\bslices? (left|remain|open)\b|\bhow much is left\b"
+            r"|\bmy budget\b|\bhow many hours (left|remain)\b|\bhours? (are |is )?left\b",
+            re.I,
+        ),
+    ),
+    (
+        "status",
+        re.compile(
+            r"\bwhat'?s pending\b|\bwhat is pending\b|\banything (waiting|pending)\b"
+            r"|\bwaiting on me\b|\bhow many asks\b|\bhow many (messages|claims)\b"
+            r"|\bwhat'?s in the queue\b",
+            re.I,
+        ),
+    ),
+    (
+        "identity",
+        re.compile(
+            r"\bwho are you\b|\bwhat are you\b|\bwhat is this\b|\bwhat do you do\b"
+            r"|\bwho is this\b|\bare you (a |an |the )?(bot|ai|human|real|person|robot)\b",
+            re.I,
+        ),
+    ),
+)
+
+FOLLOW_WINDOW_HOURS = 48
+
+_RE_PREFIX = re.compile(r"^\s*(re|fw|fwd)\s*:\s*", re.I)
 
 HOURS_PER_CLAIM: dict[str, float] = {
     "money": 1.0,
@@ -87,6 +162,280 @@ def _initial_status(conn: sqlite3.Connection, verdict: str, category: str, sourc
     return HOLD
 
 
+def _base_subject(subject: str) -> str:
+    """The subject without its reply prefixes, so two replies to one note compare equal."""
+    text = " ".join((subject or "").split())
+    while True:
+        stripped = _RE_PREFIX.sub("", text, count=1).strip()
+        if stripped == text:
+            return text
+        text = stripped
+
+
+def _reply_subject(subject: str, fallback: str = "") -> str:
+    base = _base_subject(subject) or _base_subject(fallback) or "your note"
+    return f"Re: {base}"[:998]
+
+
+def _record_message(
+    conn: sqlite3.Connection,
+    claim_id: int,
+    *,
+    source: str,
+    body: str,
+    direction: str,
+    now: Any = None,
+) -> None:
+    """One line of the conversation behind a card. This is the only place message text is kept."""
+    if not (body or "").strip():
+        return
+    moment = now or db.utcnow()
+    conn.execute(
+        "INSERT INTO claim_messages(claim_id, source, direction, body, created_at) VALUES(?, ?, ?, ?, ?)",
+        (claim_id, source, direction, (body or "").strip(), moment.isoformat(timespec="seconds")),
+    )
+    conn.commit()
+
+
+def thread(conn: sqlite3.Connection, claim_id: int) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT source, direction, body, created_at FROM claim_messages WHERE claim_id = ? ORDER BY id",
+        (claim_id,),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def _open_thread(conn: sqlite3.Connection, claimant: sqlite3.Row, claim: Claim, now: Any) -> sqlite3.Row | None:
+    """The card this message continues, if one is still open.
+
+    Mail is matched on the Inkbox thread id, or on the subject once a reply arrives as
+    a new thread because the sender changed the line, and only while the card is still
+    open: a decided card has had its answer. A text has no subject to match, so it is
+    only folded in when it reads as conversation, and only inside a window where the
+    thread is still recognisably the same one.
+    """
+    if claim.source == "email":
+        if claim.thread_ref:
+            row = conn.execute(
+                "SELECT * FROM claims WHERE claimant_id = ? AND status = 'held' AND source = 'email' "
+                "AND thread_ref = ? ORDER BY id DESC LIMIT 1",
+                (claimant["id"], claim.thread_ref),
+            ).fetchone()
+            if row is not None:
+                return row
+        base = _base_subject(claim.subject)
+        if base:
+            for row in conn.execute(
+                "SELECT * FROM claims WHERE claimant_id = ? AND status = 'held' AND source = 'email' "
+                "ORDER BY id DESC",
+                (claimant["id"],),
+            ).fetchall():
+                if _base_subject(row["subject"]) == base:
+                    return row
+        return None
+    if claim.source == "imessage" and claim.conversation:
+        cutoff = (now - timedelta(hours=FOLLOW_WINDOW_HOURS)).isoformat(timespec="seconds")
+        return conn.execute(
+            "SELECT * FROM claims WHERE claimant_id = ? AND status = 'held' AND source = 'imessage' "
+            "AND created_at >= ? ORDER BY id DESC LIMIT 1",
+            (claimant["id"], cutoff),
+        ).fetchone()
+    return None
+
+
+def _kind(conn: sqlite3.Connection, claim: Claim) -> str:
+    """Is this somebody talking, or somebody asking for something?
+
+    Everything here leans towards ``ask``, because the failure that costs a person
+    something is auto-answering a request for their time. Long text, any request
+    marker, and any category the scorer already read as more than a favour all stop
+    the conversation and go to the desk. Past that guard, a short message asking
+    about the agent itself, the ledger, the budget, or the queue is answered at once
+    from live state: those are questions about this app, and no slice can be spent
+    on one, so they are read before the scorer's category. A greeting is answered
+    the same way. Only then does the cheap model get a vote, and a greeting still
+    catches the case where the model is silent.
+    """
+    if not db.setting_bool(conn, "chat_replies"):
+        return "ask"
+    text = (claim.text or "").strip()
+    if not text:
+        return "ask"
+    if len(text.split()) > CHAT_MAX_WORDS or ACTION_MARKERS.search(text):
+        return "ask"
+    if _topics(text):
+        return "chat"
+    if (claim.category or "favor").lower() != "favor":
+        return "ask"
+    if REQUEST_MARKERS.search(text):
+        return "ask"
+    if CHAT_PATTERNS.match(text):
+        return "chat"
+    return llm.classify(text, claim.subject or "") or "ask"
+
+
+def _topics(text: str) -> tuple[str, ...]:
+    """Every question a short message asks, straight from the rules.
+
+    Matched anywhere in the message rather than at the first word, because people
+    open with the thing that puzzles them ("who are you and what have you turned
+    down this week?") far more often than with a greeting. All the matches are kept
+    rather than the first: a sentence that asks two things deserves two answers, and
+    taking only the first drops half of what was asked. A message this quiet still
+    goes through the request-marker guard above before it can get here.
+    """
+    return tuple(topic for topic, pattern in CHAT_TOPICS if pattern.search(text))
+
+
+def _chat_line(
+    conn: sqlite3.Connection,
+    display_name: str,
+    topics: tuple[str, ...] = (),
+    question: str = "",
+) -> str:
+    open_claims = int(conn.execute("SELECT COUNT(*) FROM claims WHERE status = 'held'").fetchone()[0] or 0)
+    total = int(conn.execute("SELECT COUNT(*) FROM ledger_entries").fetchone()[0] or 0)
+    denied = int(
+        conn.execute("SELECT COUNT(*) FROM ledger_entries WHERE verdict = 'deny'").fetchone()[0] or 0
+    )
+    # "What have you turned down" wants a refusal, so the newest denial leads and
+    # the newest row of any kind is only the fallback when nothing was refused.
+    last = conn.execute(
+        "SELECT reason FROM ledger_entries WHERE verdict = 'deny' ORDER BY id DESC LIMIT 1"
+    ).fetchone() or conn.execute("SELECT reason FROM ledger_entries ORDER BY id DESC LIMIT 1").fetchone()
+    ledger = {"total": total, "denied": denied, "last": last["reason"] if last else ""}
+    return voice.chat_answer(
+        question=question,
+        name=display_name,
+        week=scoring.week_state(conn),
+        open_claims=open_claims,
+        url=os.environ.get("LAST_SLICE_PUBLIC_URL", "").strip(),
+        topics=topics,
+        ledger=ledger,
+    )
+
+
+def _answer_chat(row: sqlite3.Row) -> tuple[str, str, str]:
+    """Answer in the thread it came from, with no human in the loop. Returns (delivery, status, error)."""
+    reply = row["draft_reply"] or ""
+    if row["source"] == "imessage":
+        conversation = row["imessage_conversation_id"] or ""
+        if not conversation:
+            return "held: no iMessage thread on file", "", ""
+        ok, error = inkbox.send_reply(conversation, reply)
+    elif row["source"] == "email":
+        if not row["claimant_email"]:
+            return "held: no email address on file", "", ""
+        ok, error = inkbox.send_mail(
+            to=row["claimant_email"],
+            subject=_reply_subject(row["subject"], row["ask_summary"]),
+            body=reply,
+            in_reply_to=row["mail_message_id"] or "",
+        )
+    else:
+        return "held: no channel takes a quick reply", "", ""
+    if ok:
+        return "sent: answered in the thread", "sent", ""
+    return f"failed: {error}", "failed", error
+
+
+def _chat(
+    conn: sqlite3.Connection,
+    claimant: sqlite3.Row,
+    claim: Claim,
+    *,
+    now: Any,
+) -> dict[str, Any]:
+    """Somebody said hello. Log it, answer it, and spend no slice and no decision on it."""
+    line = _chat_line(conn, claimant["display_name"], _topics(claim.text or ""), claim.text or "")
+    stamp = now.isoformat(timespec="seconds")
+    cur = conn.execute(
+        "INSERT INTO claims(claimant_id, source, raw_text, ask_summary, category, stake, score, factors, "
+        "verdict, reason, draft_reply, status, public_label, subject, created_at, external_ref, "
+        "mail_message_id, thread_ref, decided_at, decided_by) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            claimant["id"],
+            claim.source,
+            claim.text,
+            claim.ask_summary,
+            "favor",
+            "low",
+            0.0,
+            "{}",
+            "borderline",
+            CHAT_REASON,
+            line,
+            CHATTED,
+            public_label_for(claimant),
+            claim.subject,
+            stamp,
+            claim.external_ref,
+            claim.message_id,
+            claim.thread_ref,
+            stamp,
+            "agent",
+        ),
+    )
+    conn.commit()
+    claim_id = int(cur.lastrowid or 0)
+    _record_message(conn, claim_id, source=claim.source, body=claim.text, direction="inbound", now=now)
+    row = _get(conn, claim_id)
+    assert row is not None
+    delivery, reply_status, reply_error = _answer_chat(row)
+    conn.execute(
+        "UPDATE claims SET delivery = ?, reply_status = ?, reply_error = ? WHERE id = ?",
+        (delivery, reply_status, reply_error, claim_id),
+    )
+    conn.commit()
+    if reply_status == "sent":
+        _record_message(conn, claim_id, source=claim.source, body=line, direction="outbound", now=now)
+    claimants.sync_counters(conn, claimant["id"])
+    fresh = _get(conn, claim_id)
+    assert fresh is not None
+    return {
+        "claim_id": claim_id,
+        "claim": fresh,
+        "claimant": claimant,
+        "status": CHATTED,
+        "delivery": delivery,
+        "chat": True,
+    }
+
+
+def _follow_up(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    claim: Claim,
+    claimant: sqlite3.Row,
+    *,
+    now: Any,
+) -> dict[str, Any]:
+    """A second message on a card that is still open: append it there and file nothing new."""
+    _record_message(conn, row["id"], source=claim.source, body=claim.text, direction="inbound", now=now)
+    conn.execute(
+        "UPDATE claims SET raw_text = ?, mail_message_id = COALESCE(NULLIF(?, ''), mail_message_id), "
+        "thread_ref = COALESCE(NULLIF(?, ''), thread_ref) WHERE id = ?",
+        (
+            f"{row['raw_text']}\n\n{claim.text}".strip(),
+            claim.message_id,
+            claim.thread_ref,
+            row["id"],
+        ),
+    )
+    conn.commit()
+    fresh = _get(conn, row["id"])
+    assert fresh is not None
+    return {
+        "claim_id": row["id"],
+        "claim": fresh,
+        "claimant": claimant,
+        "status": fresh["status"],
+        "delivery": "added to the open claim",
+        "followup": True,
+    }
+
+
 def ingest(
     conn: sqlite3.Connection,
     claim: Claim,
@@ -106,6 +455,18 @@ def ingest(
         phone=claim.phone,
         conversation=claim.conversation,
     )
+
+    kind = _kind(conn, claim) if refine else "ask"
+    if kind == "chat" or claim.source == "email":
+        # Mail follows the thread, so a reply lands on the card that asked for it. A
+        # text is only folded in when it is conversation: two asks in one thread are
+        # still two decisions.
+        continuing = _open_thread(conn, claimant, claim, now)
+        if continuing is not None:
+            return _follow_up(conn, continuing, claim, claimant, now=now)
+    if kind == "chat":
+        return _chat(conn, claimant, claim, now=now)
+
     category, stake, worth = claim.category, claim.stake, None
     if refine:
         reading = llm.assess(claim.text, claim.subject or "")
@@ -153,8 +514,9 @@ def ingest(
     status = _initial_status(conn, evaluation["verdict"], claim.category, claim.source)
     cur = conn.execute(
         "INSERT INTO claims(claimant_id, source, raw_text, ask_summary, category, stake, score, "
-        "factors, verdict, reason, draft_reply, status, public_label, subject, created_at, external_ref) "
-        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "factors, verdict, reason, draft_reply, status, public_label, subject, created_at, external_ref, "
+        "mail_message_id, thread_ref, forwarded_by) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             claimant["id"],
             claim.source,
@@ -172,10 +534,14 @@ def ingest(
             claim.subject,
             now.isoformat(timespec="seconds"),
             claim.external_ref,
+            claim.message_id,
+            claim.thread_ref,
+            claim.forwarded_by,
         ),
     )
     conn.commit()
     claim_id = int(cur.lastrowid or 0)
+    _record_message(conn, claim_id, source=claim.source, body=claim.text, direction="inbound", now=now)
     row = _get(conn, claim_id)
     assert row is not None
 
@@ -220,6 +586,25 @@ def _publish(conn: sqlite3.Connection, row: sqlite3.Row) -> int:
     return int(cur.lastrowid or 0)
 
 
+def _send_email(row: sqlite3.Row, body: str) -> tuple[bool, str]:
+    """Out through the Inkbox mailbox when the ask arrived by mail, else the SMTP connector.
+
+    An Inkbox reply quotes the inbound Message-ID, so it lands inside the conversation
+    instead of arriving as a new one; a claim that never came through the mailbox keeps
+    using the plain connector.
+    """
+    subject = _reply_subject(row["subject"], row["ask_summary"])
+    if row["source"] == "email" and (row["mail_message_id"] or row["thread_ref"]):
+        return inkbox.send_mail(
+            to=row["claimant_email"],
+            subject=subject,
+            body=body,
+            in_reply_to=row["mail_message_id"] or "",
+        )
+    sent = connectors.send_email(row["claimant_email"], subject, body)
+    return sent, "" if sent else "no mail transport connected"
+
+
 def _deliver(row: sqlite3.Row, status: str) -> tuple[str, str, str]:
     """Try every door this claim came through. Returns (what happened, reply_status, reply_error)."""
     granted = status in GRANTED_STATUSES
@@ -237,11 +622,11 @@ def _deliver(row: sqlite3.Row, status: str) -> tuple[str, str, str]:
         return f"failed: {error}", "failed", error
 
     if source in ("email", "manual") and row["claimant_email"]:
-        subject = row["subject"] or row["ask_summary"][:70]
-        if not subject.lower().startswith("re:"):
-            subject = f"Re: {subject}"
-        if connectors.send_email(row["claimant_email"], subject, reply):
+        ok, error = _send_email(row, reply)
+        if ok:
             delivered.append("emailed")
+        elif error:
+            return f"failed: {error}", "failed", error
 
     if source == "github" and row["external_ref"].startswith("github:"):
         repo, _, number = row["external_ref"][len("github:") :].partition("#")
@@ -293,6 +678,8 @@ def _finish(
     _publish(conn, fresh)
     claimants.sync_counters(conn, fresh["claimant_id"])
     delivery, reply_status, reply_error = _deliver(fresh, status)
+    if reply_status == "sent":
+        _record_message(conn, row["id"], source=fresh["source"], body=fresh["draft_reply"] or "", direction="outbound", now=now)
     conn.execute(
         "UPDATE claims SET delivery = ?, reply_status = ?, reply_error = ? WHERE id = ?",
         (delivery, reply_status, reply_error, row["id"]),
@@ -400,6 +787,19 @@ def recent(conn: sqlite3.Connection, limit: int = 10) -> list[dict[str, Any]]:
     return [claim_view(conn, row) for row in rows]
 
 
+def chats(conn: sqlite3.Connection, limit: int = 6) -> list[dict[str, Any]]:
+    """Messages answered without a decision. Read-only history, and never a ledger row."""
+    rows = conn.execute(
+        "SELECT c.*, cl.display_name, cl.relationship, cl.email AS claimant_email, "
+        "cl.phone, cl.imessage_conversation_id, "
+        "cl.claims_made, cl.claims_granted, cl.claims_denied "
+        "FROM claims c JOIN claimants cl ON cl.id = c.claimant_id "
+        "WHERE c.status = 'chatted' ORDER BY c.id DESC LIMIT ?",
+        (limit,),
+    ).fetchall()
+    return [claim_view(conn, row) for row in rows]
+
+
 def claim_view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
     factors = json.loads(row["factors"] or "{}")
     rate, granted, decisions = claimants.take_rate(conn, row["claimant_id"])
@@ -424,6 +824,7 @@ def claim_view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
         "ask_summary": row["ask_summary"],
         "raw_text": row["raw_text"],
         "subject": row["subject"],
+        "forwarded_by": row["forwarded_by"],
         "created_at": row["created_at"],
         "decided_at": row["decided_at"],
         "decided_by": row["decided_by"],
@@ -444,6 +845,9 @@ def claim_view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
             "claims_denied": row["claims_denied"],
         },
         "neighbours": neighbours,
+        "thread": thread(conn, row["id"]),
+        "mail_message_id": row["mail_message_id"],
+        "thread_ref": row["thread_ref"],
     }
 
 
@@ -471,6 +875,7 @@ def stats(conn: sqlite3.Connection) -> dict[str, int]:
         "held": count("SELECT COUNT(*) FROM claims WHERE status = 'held'"),
         "granted": count("SELECT COUNT(*) FROM claims WHERE status IN ('sent', 'auto_granted')"),
         "denied": count("SELECT COUNT(*) FROM claims WHERE status = 'denied'"),
+        "chatted": count("SELECT COUNT(*) FROM claims WHERE status = 'chatted'"),
         "ledger": count("SELECT COUNT(*) FROM ledger_entries"),
         "commitments": count("SELECT COUNT(*) FROM commitments"),
     }

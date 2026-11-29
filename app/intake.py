@@ -1,8 +1,8 @@
 """Turning the outside world into one shape: a claim.
 
-Five doors, one record. Email arrives from an AgentMail webhook, Slack from an
-Events API callback, GitHub from an issue webhook, iMessage from an Inkbox
-webhook, and anything else from a manual POST. Every door is normalised here so
+Six doors, one record. Email arrives from an AgentMail webhook, Slack from an
+Events API callback, GitHub from an issue webhook, iMessage and mail from Inkbox
+webhooks, and anything else from a manual POST. Every door is normalised here so
 the scoring code never has to know where a request came from.
 
 Nothing in this module is clever about the text: category and stakes come from
@@ -12,6 +12,7 @@ scoring.py, which is the part that should be checked.
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -88,6 +89,9 @@ class Claim:
     channel: str = ""
     phone: str = ""
     conversation: str = ""
+    message_id: str = ""
+    thread_ref: str = ""
+    forwarded_by: str = ""
     raw: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -195,6 +199,212 @@ def from_email(payload: dict[str, Any]) -> Claim | None:
         subject=subject,
         external_ref=f"agentmail:{ref}" if ref else "",
         raw={"inbox_id": message.get("inbox_id", ""), "thread_id": message.get("thread_id", "")},
+    )
+
+
+QUOTE_START = re.compile(
+    r"^\s*(>"
+    r"|On\s.{6,}wrote:\s*$"
+    r"|-{2,}\s*Original Message"
+    r"|From:\s.+@"
+    r"|_{6,}\s*$)",
+    re.I,
+)
+SIGNATURE = re.compile(r"^\s*(--\s*$|—\s*$|Sent from my\b)", re.I)
+
+
+def strip_quotes(text: str) -> str:
+    """What this person wrote now, without the chain underneath it or the signature.
+
+    A reply arrives with the whole previous conversation attached, and scoring that
+    text reads the same sentence twice and calls it a new ask. The cut happens at
+    the first line that opens a quote block and again at a signature delimiter, so
+    what is left is the part that was actually typed above the fold.
+    """
+    kept: list[str] = []
+    for line in (text or "").replace("\r\n", "\n").split("\n"):
+        if QUOTE_START.match(line) or SIGNATURE.match(line):
+            break
+        kept.append(line)
+    return clean_text("\n".join(kept))
+
+
+FORWARD_SUBJECT = re.compile(r"^\s*\[?\s*(?:fwd?|fw)\s*[:\]]", re.I)
+FORWARD_SEPARATOR = re.compile(
+    r"^\s*(?:-{2,}\s*forwarded message\s*-{2,}|begin forwarded message\s*:?)\s*$", re.I
+)
+FORWARD_FIELD = re.compile(r"^\s*(from|sent|date|subject|to|cc|reply-to)\s*:\s*(.*)$", re.I)
+
+
+@dataclass
+class Forwarded:
+    """The message a person put in front of us, rather than their own words."""
+
+    name: str
+    email: str
+    subject: str
+    body: str
+
+
+def _forward_headers(message: dict[str, Any]) -> dict[str, str]:
+    raw = message.get("headers")
+    found: dict[str, str] = {}
+    if isinstance(raw, dict):
+        found = {str(key).lower(): str(value) for key, value in raw.items()}
+    elif isinstance(raw, list):
+        for header in raw:
+            if isinstance(header, dict):
+                key = str(header.get("name") or header.get("key") or "")
+                if key:
+                    found[key.lower()] = str(header.get("value") or "")
+    return found
+
+
+def _forward_fields(body: str) -> tuple[dict[str, str], str] | None:
+    """The embedded header block and the original body underneath it."""
+    lines = (body or "").replace("\r\n", "\n").split("\n")
+    start = 0
+    for index, line in enumerate(lines):
+        if FORWARD_SEPARATOR.match(line):
+            start = index + 1
+            break
+    fields: dict[str, str] = {}
+    index = start
+    while index < len(lines):
+        line = lines[index]
+        match = FORWARD_FIELD.match(line)
+        if match:
+            fields[match.group(1).lower()] = match.group(2).strip()
+            index += 1
+            continue
+        if not line.strip():
+            index += 1
+            continue
+        break
+    if not fields.get("from"):
+        return None
+    return fields, "\n".join(lines[index:])
+
+
+def _looks_forwarded(
+    *, subject: str, body: str, headers: dict[str, str], sender_email: str
+) -> bool:
+    if FORWARD_SUBJECT.match(subject or ""):
+        return True
+    if any(FORWARD_SEPARATOR.match(line) for line in (body or "").split("\n")):
+        return True
+    if headers.get("x-forwarded-message-id") and headers.get("x-forwarded-for"):
+        return True
+    owner = os.environ.get("LAST_SLICE_OWNER_EMAIL", "").strip().lower()
+    return bool(owner) and owner == (sender_email or "").lower()
+
+
+def bare_subject(subject: str) -> str:
+    """A subject without the forwarding prefixes stacked in front of it."""
+    text = (subject or "").strip()
+    while FORWARD_SUBJECT.match(text):
+        text = text[FORWARD_SUBJECT.match(text).end() :].strip()
+    return text
+
+
+def parse_forward(
+    *, subject: str, body: str, message: dict[str, Any], sender_email: str
+) -> Forwarded | None:
+    """Who really wrote this, when the mail arrived as a forward.
+
+    A forward is mail somebody put in front of us, not mail from the person who
+    pressed send: scoring it against the forwarder's history would answer the wrong
+    person, so the original sender is pulled out of the embedded header block and
+    the ask is scored as theirs. Anything unreadable returns None, which keeps the
+    outer sender exactly as before.
+    """
+    headers = _forward_headers(message)
+    if not _looks_forwarded(
+        subject=subject, body=body, headers=headers, sender_email=sender_email
+    ):
+        return None
+    found = _forward_fields(body)
+    if found is None:
+        return None
+    fields, original = found
+    name, email = parse_address(fields.get("from") or "")
+    if not email or email.lower() == (inkbox.mailbox() or "").lower():
+        return None
+    return Forwarded(
+        name=name,
+        email=email,
+        subject=bare_subject(fields.get("subject") or "") or bare_subject(subject),
+        body=original,
+    )
+
+
+def from_email_inkbox(payload: dict[str, Any]) -> Claim | None:
+    """An Inkbox 'message.received' webhook: mail into the mailbox the agent answers from.
+
+    The envelope carries the RFC 5322 ``message_id`` that a reply must quote to land
+    in the same thread, and a ``thread_id`` that ties the conversation together. The
+    quoted chain under the new lines is cut before anything is scored.
+    """
+    if str(payload.get("event_type") or "") != "message.received":
+        return None
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return None
+    message = data.get("message")
+    if not isinstance(message, dict):
+        return None
+    if str(message.get("direction") or "inbound").lower() != "inbound":
+        return None
+
+    name, email = parse_address(str(message.get("from_address") or ""))
+    if not email or email == inkbox.mailbox():
+        # No readable sender, or our own reply coming back through the webhook.
+        return None
+
+    subject = str(message.get("subject") or "").strip()
+    raw_body = str(message.get("body") or "")
+    forwarded = parse_forward(
+        subject=subject, body=raw_body, message=message, sender_email=email
+    )
+    forwarder = email if forwarded is not None else ""
+    if forwarded is not None:
+        name, email = forwarded.name or prettify(forwarded.email), forwarded.email
+        subject = forwarded.subject
+        raw_body = forwarded.body or raw_body
+
+    body = strip_quotes(raw_body)
+    if not body.strip():
+        # A body of nothing but quotes is still a reply: fall back to the snippet
+        # rather than drop the person because the mailbox truncated the text.
+        body = strip_quotes(str(message.get("snippet") or raw_body))
+    if not (body.strip() or subject):
+        return None
+
+    contacts = data.get("contacts")
+    if isinstance(contacts, list) and not forwarder:
+        for contact in contacts:
+            if isinstance(contact, dict) and str(contact.get("bucket") or "") == "from":
+                name = str(contact.get("name") or "").strip() or name
+                break
+
+    envelope = str(payload.get("id") or "")
+    return _claim(
+        source="email",
+        text=body or subject,
+        name=name or prettify(email),
+        email=email,
+        handle=email,
+        forwarded_by=forwarder,
+        subject=subject,
+        external_ref=f"inkbox:{envelope}" if envelope else "",
+        message_id=str(message.get("message_id") or "").strip(),
+        thread_ref=str(message.get("thread_id") or "").strip(),
+        raw={
+            "mailbox_id": str(message.get("mailbox_id") or ""),
+            "body_state": str(message.get("body_state") or ""),
+            "has_attachments": bool(message.get("has_attachments")),
+            "forwarded_by": forwarder,
+        },
     )
 
 

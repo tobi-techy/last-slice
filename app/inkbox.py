@@ -1,9 +1,15 @@
-"""The iMessage door: an Inkbox webhook in, a text back out.
+"""The Inkbox door: a webhook in, the same identity back out.
 
-Inkbox holds the phone number and the Apple-side connection; this process only
-sees a JSON envelope and a conversation id. That means the whole door is two
-verbs — accept an event, send a reply into the conversation it came from — plus
-one piece of memory, so a retried delivery never files the same ask twice.
+Inkbox holds the phone number and the mailbox; this process only sees a JSON
+envelope and an id. That means the whole door is two verbs — accept an event,
+send a reply back into the conversation or thread it came from — plus one piece
+of memory, so a retried delivery never files the same ask twice.
+
+Two channels, one identity:
+
+* ``imessage.received`` → ``POST /imessage/messages`` into the conversation,
+* ``message.received``  → ``POST /mail/mailboxes/{address}/messages`` with the
+  inbound RFC 5322 ``message_id`` as ``in_reply_to_message_id``.
 
 Like every outside call in Last Slice, a dead transport costs one log line: the
 reply is recorded as failed on the claim and the desk keeps working.
@@ -14,6 +20,10 @@ a direct call is the only case that reads ``INKBOX_API_KEY``.
 
     POST {INKBOX_BASE_URL}/imessage/messages?agent_identity_id=<id>
     {"conversation_id": "...", "text": "..."}
+
+    POST {INKBOX_BASE_URL}/mail/mailboxes/{mailbox}/messages
+    {"recipients": {"to": ["..."]}, "subject": "...", "body_text": "...",
+     "in_reply_to_message_id": "<abc123@example.com>"}
 """
 
 from __future__ import annotations
@@ -32,6 +42,7 @@ log = logging.getLogger("lastslice.inkbox")
 
 DEFAULT_BASE = "https://inkbox.ai/api/v1"
 DEFAULT_AGENT_ID = "44d3079d-5916-4404-801a-fce890a28eb3"
+DEFAULT_MAILBOX = "slice-ai@inkboxmail.com"
 DEFAULT_PUBLIC_URL = "https://last-slice-app-bnchn.sprites.app"
 
 # The shared router number the human texted `connect @slice-ai` to. Anything
@@ -59,6 +70,11 @@ def agent_id() -> str:
     return (os.environ.get("INKBOX_AGENT_ID") or DEFAULT_AGENT_ID).strip()
 
 
+def mailbox() -> str:
+    """The address the agent owns and answers from: one identity, both directions."""
+    return (os.environ.get("INKBOX_MAILBOX") or DEFAULT_MAILBOX).strip().lower()
+
+
 def gateway_mode() -> bool:
     """A Sprites Custom API connector: the Sprite identifies itself, so no key."""
     return "/v1/gateway/" in base_url()
@@ -66,6 +82,11 @@ def gateway_mode() -> bool:
 
 def wired() -> bool:
     return gateway_mode() or bool(api_key())
+
+
+def mail_wired() -> bool:
+    """Mail rides the same transport as the texts: a gateway connector or a key."""
+    return wired()
 
 
 def mode() -> str:
@@ -207,4 +228,39 @@ def send_reply(conversation_id: str, text: str) -> tuple[bool, str]:
         log.warning("inkbox reply returned %s: %s", response.status_code, detail)
         return False, f"inkbox {response.status_code}: {detail}"
     log.info("inkbox reply queued into %s", conversation_id)
+    return True, ""
+
+
+def send_mail(*, to: str, subject: str, body: str, in_reply_to: str = "") -> tuple[bool, str]:
+    """POST a reply out of the agent's own mailbox. Threading comes from the inbound Message-ID.
+
+    Inkbox resolves the thread from ``in_reply_to_message_id`` (the RFC 5322 id of the
+    email being answered), so the reply arrives inside the conversation the ask came
+    from instead of as a new one. A mailbox over its storage cap answers 402, which
+    lands on the claim as a failed reply rather than as a lost one.
+    """
+    if not to or "@" not in to:
+        return False, "no email address on file"
+    text = plain(body)
+    if not text:
+        return False, "empty reply"
+    payload: dict[str, Any] = {
+        "recipients": {"to": [to]},
+        "subject": (subject or "Re: your note")[:998],
+        "body_text": text,
+    }
+    if in_reply_to:
+        payload["in_reply_to_message_id"] = in_reply_to
+    url = f"{base_url()}/mail/mailboxes/{mailbox()}/messages"
+    try:
+        with _client() as client:
+            response = client.post(url, json=payload, headers=headers())
+    except httpx.HTTPError as exc:
+        log.warning("inkbox mail to %s failed: %s", to, exc.__class__.__name__)
+        return False, f"transport error: {exc.__class__.__name__}"
+    if response.status_code >= 400:
+        detail = _error_detail(response)
+        log.warning("inkbox mail returned %s: %s", response.status_code, detail)
+        return False, f"inkbox {response.status_code}: {detail}"
+    log.info("inkbox mail queued to %s", to)
     return True, ""

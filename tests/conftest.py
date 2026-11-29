@@ -42,6 +42,7 @@ def isolated_state(monkeypatch, tmp_path):
         "INKBOX_BASE_URL",
         "INKBOX_API_KEY",
         "INKBOX_AGENT_ID",
+        "INKBOX_MAILBOX",
         "INKBOX_OWN_NUMBERS",
         "LAST_SLICE_PUBLIC_URL",
     ):

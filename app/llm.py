@@ -9,6 +9,10 @@ Two tiers, because they are asked for different work:
 
 * the main model words the replies and the one-sentence ledger reason,
 * the cheap model reads the ask and reports category, stakes, and upside.
+
+The cheap tier is a reasoning model, which spends its budget thinking before it
+answers, so it gets room to finish and its reasoning channel is read when the
+content channel comes back empty.
 """
 
 from __future__ import annotations
@@ -27,14 +31,23 @@ log = logging.getLogger("lastslice.llm")
 DEFAULT_BASE = "https://api.llmapi.ai/v1"
 DEFAULT_MODEL = "claude-sonnet-5-5"
 DEFAULT_CHEAP_MODEL = "deepseek-v4.1-flash-1017"
-TIMEOUT = 8.0
+TIMEOUT = 20.0
 ATTEMPTS = 2
+CHEAP_MAX_TOKENS = 400
 
 _ASSESS_SYSTEM = (
     "You classify one request sent to a busy person. Reply with JSON only, no prose: "
     '{"category": "<one of %s>", "stake": "<low|medium|high>", "upside": <0.0-1.0>}. '
     "Upside is how much the person asking stands to gain, not how much they want it."
 ) % ", ".join(sorted(CATEGORY_UPSIDE))
+
+_CLASSIFY_SYSTEM = (
+    "You read one message sent to a busy person and decide what it is. Reply with JSON "
+    'only, no prose: {"kind": "chat"} or {"kind": "ask"}. A message is an ask when it '
+    "wants a yes or a no, a slot on their calendar, money, work, an opinion, or anything "
+    "they would have to stop and decide about. Greetings, thanks, congratulations, "
+    "quick confirmations and small talk are chat. If you cannot tell, answer ask."
+)
 
 
 def base_url() -> str:
@@ -130,8 +143,13 @@ def _text(result: dict[str, Any] | None) -> str | None:
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         return None
     message = choices[0].get("message")
-    content = (message or {}).get("content") if isinstance(message, dict) else None
-    return content.strip() if isinstance(content, str) and content.strip() else None
+    if not isinstance(message, dict):
+        return None
+    for field in ("content", "reasoning_content", "reasoning"):
+        value = message.get(field)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
 
 
 def complete(
@@ -188,7 +206,7 @@ def assess(text: str, subject: str = "") -> dict[str, Any] | None:
     if not wired() or not (text or subject):
         return None
     prompt = f"Subject: {subject}\n\nMessage:\n{text}"[:4000]
-    raw = _parsed(complete(_ASSESS_SYSTEM, prompt, tier="cheap", max_tokens=120, temperature=0.2))
+    raw = _parsed(complete(_ASSESS_SYSTEM, prompt, tier="cheap", max_tokens=CHEAP_MAX_TOKENS, temperature=0.2))
     if not raw:
         return None
     category = str(raw.get("category") or "").strip().lower()
@@ -206,3 +224,22 @@ def assess(text: str, subject: str = "") -> dict[str, Any] | None:
     if upside is not None:
         verdict["upside"] = max(0.0, min(1.0, upside))
     return verdict
+
+
+def classify(text: str, subject: str = "") -> str | None:
+    """Cheap tier: is this somebody talking, or somebody asking for something?
+
+    Returns ``"chat"`` or ``"ask"``, and None whenever the model is silent or
+    unsure. None is the answer that keeps the door shut: the caller treats it as
+    an ask, so an unreadable message is still held for a person to decide.
+    """
+    if not wired() or not (text or subject):
+        return None
+    prompt = f"Subject: {subject}\n\nMessage:\n{text}"[:4000]
+    raw = _parsed(complete(_CLASSIFY_SYSTEM, prompt, tier="cheap", max_tokens=CHEAP_MAX_TOKENS, temperature=0.0))
+    kind = str((raw or {}).get("kind") or "").strip().lower()
+    if kind not in ("chat", "ask"):
+        if kind:
+            log.info("llm: dropped unknown message kind %r", kind[:40])
+        return None
+    return kind
