@@ -1,0 +1,107 @@
+{% extends "base.html" %}
+{% block title %}Last Slice — the desk{% endblock %}
+
+{% block content %}
+<header class="bar">
+  <div class="wrap bar-in">
+    <a class="brand" href="/">Last Slice</a>
+    <div class="bar-meta">
+      <span class="dim hide-sm">week {{ week.week }}</span>
+      <span class="dim">{{ week.slices_left }} of {{ week.slices_per_week }} slices left</span>
+      <a class="hide-sm" href="/">ledger</a>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <div class="desk">
+    <div class="queue">
+      <div class="section-head">
+        <h2>The queue</h2>
+        <span class="mono tiny dim">{{ pending|length }} waiting</span>
+      </div>
+      {% for c in pending %}
+      {% include "partials/claim.html" %}
+      {% else %}
+      <p class="empty">Nothing waiting. The next ask lands here the moment it arrives.</p>
+      {% endfor %}
+
+      <div class="section-head spaced">
+        <h2>Decided</h2>
+        <span class="mono tiny dim">{{ stats.granted }} granted &middot; {{ stats.denied }} declined</span>
+      </div>
+      <ul class="recent">
+        {% for c in recent %}
+        <li>
+          <span class="who">{{ c.name }}</span>
+          <span class="mono tiny dim">{{ c.decided_at|clock }} &middot; {{ '%.1f'|format(c.score) }}</span>
+          <span class="mono tiny {% if c.status in ('sent', 'auto_granted') %}ok{% else %}no{% endif %}">{{ c.status|replace('_', ' ') }}{% if c.delivery and c.delivery.startswith('held') %} &middot; reply held{% endif %}</span>
+        </li>
+        {% else %}
+        <li class="mono tiny dim">No decisions yet.</li>
+        {% endfor %}
+      </ul>
+    </div>
+
+    <aside class="rail">
+      <section class="panel">
+        <h3>This week</h3>
+        <div class="slices">
+          {% for i in range(week.slices_per_week) %}
+          <i class="{% if i < week.slices_used %}on{% endif %}"></i>
+          {% endfor %}
+        </div>
+        <p class="panel-line mono tiny dim">{{ week.slices_used }} of {{ week.slices_per_week }} slices used &middot; {{ week.slices_left }} left</p>
+        <div class="load"><i style="width: {{ (week.load * 100)|round(1) }}%"></i></div>
+        <p class="panel-line mono tiny dim">{{ '%.1f'|format(week.hours_committed) }}h of {{ '%.1f'|format(week.capacity_hours) }}h committed</p>
+      </section>
+
+      <section class="panel">
+        <h3>Doors</h3>
+        <div class="conns">
+          {% for name, ok in connectors.items() %}
+          <div class="conn">
+            <span><span class="dot {% if ok %}on{% endif %}"></span>{{ name }}</span>
+            <span>{% if ok %}wired{% else %}not connected{% endif %}</span>
+          </div>
+          {% endfor %}
+        </div>
+        <p class="panel-line mono tiny dim">A door that is not wired still scores. The reply is drafted and held, and the audit keeps the gap visible.</p>
+      </section>
+
+      <section class="panel">
+        <h3>Voice and limits</h3>
+        <form method="post" action="/desk/settings" class="stack">
+          <label class="check"><input type="checkbox" name="thanksgiving_mode" value="1"{% if thanksgiving %} checked{% endif %}> <span>Thanksgiving Mode</span></label>
+          <label class="check"><input type="checkbox" name="auto_send" value="1"{% if auto_send %} checked{% endif %}> <span>It refuses without me</span></label>
+          <label class="field"><span class="mono tiny dim">slices a week</span><input type="number" name="weekly_slices" min="1" max="20" value="{{ week.slices_per_week }}"></label>
+          <label class="field"><span class="mono tiny dim">hours a week</span><input type="number" name="weekly_capacity_hours" min="0.5" step="0.5" value="{{ week.capacity_hours }}"></label>
+          <label class="field"><span class="mono tiny dim">auto-grant categories</span><input type="text" name="preapproved_categories" value="{{ preapproved|join(', ') }}"></label>
+          <button class="btn btn-small" type="submit">Apply</button>
+        </form>
+        <p class="panel-line mono tiny dim">Now speaking: {{ voice }}</p>
+      </section>
+
+      <section class="panel">
+        <h3>Add an ask</h3>
+        <form method="post" action="/desk/add" class="stack">
+          <label class="field"><span class="mono tiny dim">who</span><input type="text" name="name" required placeholder="Name"></label>
+          <label class="field"><span class="mono tiny dim">what they want</span><textarea name="text" rows="3" required placeholder="Paste it as it arrived."></textarea></label>
+          <label class="field"><span class="mono tiny dim">to you</span>
+            <select name="relationship">
+              <option value="">let it guess</option>
+              {% for r in relationships %}<option value="{{ r }}">{{ r|replace('_', ' ') }}</option>{% endfor %}
+            </select>
+          </label>
+          <button class="btn btn-small" type="submit">Score it</button>
+        </form>
+      </section>
+    </aside>
+  </div>
+</main>
+
+<footer class="foot wrap">
+  <span class="mono tiny">LAST SLICE · v{{ version }} · desk</span>
+  <span class="mono tiny">{{ stats.claimants }} people &middot; {{ stats.commitments }} commitments on the books</span>
+</footer>
+{% endblock %}

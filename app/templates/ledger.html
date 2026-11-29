@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% block title %}Last Slice — the ledger{% endblock %}
+
+{% block content %}
+<header class="bar">
+  <div class="wrap bar-in">
+    <a class="brand" href="/">Last Slice</a>
+    <div class="bar-meta">
+      <span class="dim hide-sm">week {{ week.week }}</span>
+      <span class="dim">{{ week.slices_left }} of {{ week.slices_per_week }} slices left</span>
+      <a class="hide-sm" href="/desk">desk</a>
+    </div>
+  </div>
+</header>
+
+<section class="wrap hero">
+  <div class="live"><i></i> live from a Sprite</div>
+  <h1>Somebody gets the last slice.</h1>
+  <p class="lede">Every ask that reaches Tobi goes through one agent that knows what a week actually holds: <em>{{ week.capacity_hours|round|int }} hours</em> and <em>{{ week.slices_per_week }} yesses</em>. It scores each ask against the relationship, the history, what the ask is worth and what is left. The names stay home. The arithmetic is published.</p>
+</section>
+
+<div class="wrap">
+  <div class="counters">
+    <div class="counter"><span class="mono dim label">asks</span><span class="num" data-stat="claims">{{ stats.claims }}</span></div>
+    <div class="counter"><span class="mono dim label">granted</span><span class="num" data-stat="granted">{{ stats.granted }}</span></div>
+    <div class="counter"><span class="mono dim label">declined</span><span class="num" data-stat="denied">{{ stats.denied }}</span></div>
+    <div class="counter"><span class="mono dim label">waiting</span><span class="num" data-stat="held">{{ stats.held }}</span></div>
+  </div>
+</div>
+
+<section class="wrap section">
+  <div class="section-head">
+    <h2>The ledger</h2>
+    <span class="live"><i></i> new rows arrive on their own</span>
+  </div>
+
+  <div class="rows" data-top="{{ top }}">
+    {% for e in entries %}
+    <article class="row">
+      <div class="row-time mono dim">{{ e.created_at|when }}</div>
+      <div class="row-body">
+        <div class="row-who mono">{{ e.public_label }}</div>
+        <p class="row-why">{{ e.reason }}</p>
+      </div>
+      <div class="row-verdict">
+        <span class="chip chip-{{ e.verdict }}">{{ 'granted' if e.verdict == 'grant' else 'declined' }}</span>
+        <span class="mono dim score">{{ '%.1f'|format(e.score) }}</span>
+      </div>
+    </article>
+    {% else %}
+    <p class="empty">No decisions yet. The first ask is on its way.</p>
+    {% endfor %}
+  </div>
+
+  <p class="footnote">{{ note }} No names, addresses or message text leave the machine: each person is a stable pseudonym, so the same stranger is the same stranger every week.</p>
+</section>
+
+<footer class="foot wrap">
+  <span class="mono tiny">LAST SLICE · v{{ version }} · {{ week.week }}</span>
+  <span class="mono tiny">one Sprite, one sqlite file, no queue in between</span>
+</footer>
+{% endblock %}
+
+{% block scripts %}<script src="/static/ledger.js"></script>{% endblock %}

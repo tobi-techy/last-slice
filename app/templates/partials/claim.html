@@ -1,0 +1,54 @@
+<article class="card">
+  <div class="card-top">
+    <div class="card-id">
+      <h2 class="card-name">{{ c.name }}</h2>
+      <div class="card-meta mono dim">{{ c.relationship|replace('_', ' ') }} &middot; {{ c.category }} &middot; {{ c.stake }} stakes &middot; {{ '%.1f'|format(c.hours) }}h &middot; via {{ c.source }}</div>
+    </div>
+    <div class="card-score">
+      <span class="score-num">{{ '%.1f'|format(c.score) }}</span>
+      <span class="chip chip-{{ c.verdict }}">{{ c.verdict }}</span>
+    </div>
+  </div>
+
+  <p class="card-ask">{{ c.ask_summary }}</p>
+  <p class="card-reason">{{ c.reason }}</p>
+  {% if c.delivery %}
+  <p class="delivery mono tiny{% if c.delivery.startswith('held') %} delivery-held{% endif %}">{{ c.delivery }}</p>
+  {% endif %}
+
+  <div class="bars">
+    {% for f in c.breakdown %}
+    <div class="bar">
+      <span class="bar-head mono"><span>{{ f.title }}</span><b>{{ '%.1f'|format(f.points) }}</b></span>
+      <span class="bar-track"><i style="width: {{ f.width }}%"></i></span>
+      <span class="bar-detail mono">{{ f.detail }}</span>
+    </div>
+    {% endfor %}
+  </div>
+
+  {% if c.neighbours %}
+  <p class="reminds mono tiny dim">reminds it of
+    {%- for n in c.neighbours %} {{ n.name }} ({{ n.relationship|replace('_', ' ') }}) {{ '%.2f'|format(n.similarity) }}{% if not loop.last %},{% endif %}{% endfor %}
+  </p>
+  {% endif %}
+
+  <form method="post" action="/desk/decide/{{ c.id }}" class="decide">
+    <textarea name="reply" class="reply" rows="3" spellcheck="false">{{ c.draft_reply }}</textarea>
+    <div class="btnrow">
+      <button class="btn btn-primary" name="action" value="send">Send it</button>
+      <button class="btn" name="action" value="grant">Grant, no reply</button>
+      <button class="btn btn-quiet" name="action" value="refuse">Refuse</button>
+      <span class="mono tiny dim">{{ '%.1f'|format(c.hours) }}h if you say yes</span>
+    </div>
+  </form>
+
+  <form method="post" action="/desk/relationship/{{ c.claimant_id }}" class="relform">
+    <label class="mono tiny dim" for="rel-{{ c.id }}">who they are</label>
+    <select id="rel-{{ c.id }}" name="relationship">
+      {% for r in relationships %}
+      <option value="{{ r }}"{% if r == c.relationship %} selected{% endif %}>{{ r|replace('_', ' ') }}</option>
+      {% endfor %}
+    </select>
+    <button class="btn btn-small" type="submit">Re-score</button>
+  </form>
+</article>
