@@ -312,7 +312,7 @@ def refine(draft: str, *, pack: dict, name: str, ask: str) -> str:
         f"Rewrite this reply in the same spirit and the same decision:\n\n{draft}"
     )
     system = f"{LLM_SYSTEM} Voice: {VOICE_HINTS.get(pack['name'], VOICE_HINTS['plain'])}"
-    refined = llm.complete(system, prompt, max_tokens=220) or connectors.openrouter_complete(
+    refined = llm.complete(system, prompt, max_tokens=220, scratchpad=False) or connectors.openrouter_complete(
         system=system,
         prompt=prompt,
         max_tokens=220,
@@ -335,7 +335,8 @@ SELF_LINE = (
 CHAT_ANSWER_WORDS = 55
 CHAT_ANSWER_WORDS_WITH_IDENTITY = 70
 CHAT_TEMPERATURE = 0.6
-CHAT_MAX_TOKENS = 300
+CHAT_MAX_TOKENS = 320
+CHAT_TIMEOUT = 2.6
 END_OF_SENTENCE = ".!?"
 CLOSERS = "\"'”’)]"
 
@@ -346,42 +347,52 @@ CHAT_SYSTEM = (
     "- Finish the sentence. A thought left half-written is worse than a short one.\n"
     "- Answer what they asked first, then one instinctive line. At most one figure in the "
     "whole answer. If they asked who you are, say what you do before anything else.\n"
-    "- Never address them by a phone number or an email address. You do not know their name, "
-    "so do not use one.\n"
+    "- Never address them by a phone number or an email address. Their name is in FIGURES; "
+    "use it only if you would say it out loud.\n"
     "- The only facts and numbers you may state are in FIGURES. Any other number is a lie, so "
     "do not round, estimate, or invent one. Do not describe yourself as an AI model.\n\n"
     "FIGURES\n{figures}"
 )
 
 
-def _figures_block(week: dict, open_claims: int, ledger: dict, url: str) -> tuple[str, set[int]]:
-    """The facts a written answer may use, and every number in them.
+def chat_answer(
+    *,
+    question: str,
+    name: str,
+    agent: dict,
+    url: str = "",
+    topics: tuple[str, ...] = (),
+) -> str:
+    """Answer a conversation the way this claimant's agent talks, or in the template.
 
-    The allowed set is read back out of the block itself rather than built
-    alongside it, so a figure can never be added to the prompt without also
-    becoming legal in the answer.
+    The cheap tier writes it, because a conversation wants an instinct in a couple of
+    seconds rather than a considered minute, so it is asked with reasoning off and a
+    budget under three seconds: a reasoning model given room to think spends the whole
+    window thinking and hands back a half-written answer. The rules route the message and the
+    template is the floor: an answer that is silent, too long, unfinished, or carrying
+    a number that is not in ``agent.figures`` is thrown away, because a friendly reply
+    with an invented figure is worse than a dull one.
     """
-    left = int(week.get("slices_left", 0) or 0)
-    total = int(week.get("slices_per_week", 0) or 0)
-    hours_left = max(
-        0.0,
-        float(week.get("capacity_hours", 0) or 0) - float(week.get("hours_committed", 0) or 0),
+    from . import agents, llm
+
+    template = chat_line(name=name, agent=agent, topics=topics)
+    if not (question or "").strip():
+        return template
+    limit = CHAT_ANSWER_WORDS_WITH_IDENTITY if "identity" in topics else CHAT_ANSWER_WORDS
+    block, allowed = agents.figures(agent, url)
+    asked = ", ".join(topics) if topics else "nothing in particular"
+    prompt = f"They wrote:\n{question.strip()[:1200]}\n\nWhat they asked about: {asked}."
+    written = llm.complete(
+        CHAT_SYSTEM.format(words=limit, figures=block),
+        prompt,
+        tier="cheap",
+        max_tokens=CHAT_MAX_TOKENS,
+        temperature=CHAT_TEMPERATURE,
+        timeout=CHAT_TIMEOUT,
+        attempts=1,
+        scratchpad=False,
     )
-    record = ledger or {}
-    lines = [
-        f"- slices left this week: {left}",
-        f"- slices in a normal week: {total}",
-        f"- hours of the week's capacity still open: {hours_left:g}",
-        f"- messages waiting on a decision: {open_claims}",
-        f"- verdicts on the public ledger: {int(record.get('total', 0) or 0)}",
-        f"- of those, refusals: {int(record.get('denied', 0) or 0)}",
-    ]
-    if record.get("last"):
-        lines.append(f"- the newest refusal, in the ledger's own words: {record['last']}")
-    if url:
-        lines.append(f"- the public ledger page: {url}")
-    block = "\n".join(lines)
-    return block, {int(number) for number in re.findall(r"\d+", block)}
+    return _written(written or "", allowed=allowed, name=name, limit=limit) or template
 
 
 def _terminated(body: str) -> bool:
@@ -424,49 +435,6 @@ def _written(
     return body
 
 
-def chat_answer(
-    *,
-    question: str,
-    name: str,
-    week: dict,
-    open_claims: int,
-    url: str = "",
-    topics: tuple[str, ...] = (),
-    ledger: dict | None = None,
-) -> str:
-    """Answer a conversation the way the agent talks, or in the template when it cannot.
-
-    The cheap tier writes it, because a conversation wants an instinct in a couple of
-    seconds rather than a considered minute. The rules route the message and the
-    template is the floor: an answer that is silent, too long, unfinished, or carrying
-    a number that is not in the figures is thrown away, because a friendly reply with an
-    invented figure is worse than a dull one.
-    """
-    from . import llm
-
-    template = chat_line(
-        name=name,
-        week=week,
-        open_claims=open_claims,
-        topics=topics,
-        ledger=ledger,
-    )
-    if not (question or "").strip():
-        return template
-    limit = CHAT_ANSWER_WORDS_WITH_IDENTITY if "identity" in topics else CHAT_ANSWER_WORDS
-    block, allowed = _figures_block(week, open_claims, ledger or {}, url)
-    asked = ", ".join(topics) if topics else "nothing in particular"
-    prompt = f"They wrote:\n{question.strip()[:1200]}\n\nWhat they asked about: {asked}."
-    written = llm.complete(
-        CHAT_SYSTEM.format(words=limit, figures=block),
-        prompt,
-        tier="cheap",
-        max_tokens=CHAT_MAX_TOKENS,
-        temperature=CHAT_TEMPERATURE,
-    )
-    return _written(written or "", allowed=allowed, name=name, limit=limit) or template
-
-
 def _small(number: int) -> str:
     words = {
         0: "no", 1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six",
@@ -475,49 +443,48 @@ def _small(number: int) -> str:
     return words.get(number, str(number))
 
 
-def chat_line(
-    *,
-    name: str,
-    week: dict,
-    open_claims: int,
-    topics: tuple[str, ...] = (),
-    ledger: dict | None = None,
-) -> str:
-    """The immediate answer when a message is not an ask.
+def chat_line(*, name: str, agent: dict, topics: tuple[str, ...] = ()) -> str:
+    """This claimant's agent answering a message that is not an ask.
 
-    Every number comes from the app's own state, because this is the one place the
-    agent speaks before a human has read the draft, and a friendly reply carrying an
-    invented figure would be worse than no reply at all. ``topics`` holds everything
-    the message actually asked about, and each one is answered: somebody asking who
-    this is *and* what got turned down hears both, rather than whichever rule happened
-    to match first. One figure a topic, and a bare hello gets a hello rather than the
-    state of the week.
+    Every number comes from the agent's own view of the record, because this is the one
+    place the app speaks before a human has read the draft, and a friendly reply
+    carrying an invented figure would be worse than no reply at all. ``topics`` holds
+    everything the message actually asked about, and each one is answered: somebody
+    asking who this is *and* what they got turned down hears both, rather than whichever
+    rule happened to match first. One figure a topic, and a message that asks for
+    nothing — a hello, a thank you — is answered as an instinct: nothing was decided,
+    so nothing was taken, the week is what it is, and that costs nothing.
     """
     first = greet_name(name)
     opener = f"Hi {first}" if first else "Hi"
+    week = agent.get("week") or {}
     left = int(week.get("slices_left", 0) or 0)
     total = int(week.get("slices_per_week", 0) or 0)
+    made = int(agent.get("made", 0) or 0)
+    granted = int(agent.get("granted", 0) or 0)
+    denied = int(agent.get("denied", 0) or 0)
+    decided = granted + denied
+    waiting = int(agent.get("waiting", 0) or 0)
 
     parts: list[str] = []
     detail_at: int | None = None
     if "identity" in topics:
         parts.append(SELF_LINE)
     if "ledger" in topics:
-        record = ledger or {}
-        record_total = int(record.get("total", 0) or 0)
-        record_denied = int(record.get("denied", 0) or 0)
-        if record_total <= 0:
-            parts.append("Nothing on the ledger yet.")
-        elif record_denied <= 0:
-            parts.append(f"All {_small(record_total)} verdicts came back yes.")
+        if made <= 0:
+            parts.append("Nothing of yours on my ledger yet.")
+        elif decided <= 0:
+            parts.append("Nothing of yours has been decided yet.")
+        elif made == 1:
+            parts.append("Your one ask came back yes." if denied <= 0 else "Your one ask came back no.")
+        elif denied <= 0:
+            parts.append(f"All {_small(decided)} of your asks came back yes.")
         else:
-            parts.append(
-                f"{_small(record_denied).capitalize()} of {_small(record_total)} "
-                "verdicts came back no."
-            )
-        if record_total and record.get("last"):
+            parts.append(f"{_small(denied).capitalize()} of your {_small(decided)} asks came back no.")
+        if denied > 0 and agent.get("newest_refusal"):
+            # Their own refusal, in the ledger's own words: nobody else's business.
             detail_at = len(parts)
-            parts.append(f"Newest: {record['last']}")
+            parts.append(f"The last one I turned down for you: {agent['newest_refusal']}")
     if "budget" in topics:
         if left <= 0:
             parts.append("This week is full.")
@@ -528,19 +495,35 @@ def chat_line(
         else:
             parts.append(f"{_small(left).capitalize()} slices left this week.")
     if "status" in topics:
-        if open_claims <= 0:
-            parts.append("Nothing waiting on you.")
-        elif open_claims == 1:
-            parts.append("One ask waiting on you.")
+        if waiting <= 0:
+            parts.append("Nothing of yours is waiting on me.")
+        elif waiting == 1:
+            parts.append("One ask of yours is waiting on me.")
         else:
-            parts.append(f"{_small(open_claims).capitalize()} asks waiting on you.")
+            parts.append(f"{_small(waiting).capitalize()} of your asks are waiting on me.")
     if not parts:
-        return f"{opener}. Nothing from you today — what do you need?"
+        # A hello, or a thank you. Smalltalk is answered as an instinct, not with a
+        # question back: nothing was decided, so nothing was taken, the week is where
+        # it is, and that costs nothing. Asking "what do you need?" turns the agent
+        # into a helpdesk, which is the one thing it is not.
+        if left <= 0:
+            where = "The week is full"
+        elif left == 1:
+            where = "You're at one slice left"
+        elif total and left >= total:
+            where = f"All {_small(total)} slices are still open"
+        else:
+            where = f"You're at {_small(left)} slices left"
+        return (
+            f"{opener}. Nothing to decide, so nothing taken. "
+            f"{where}, and this costs you none of it. That's the whole read."
+        )
     body = f"{opener}. " + " ".join(parts)
-    if detail_at is not None and len(body.split()) > CHAT_ANSWER_WORDS:
-        # The generic line is worth less than the answer, so the newest reason is the
-        # last thing to go: what is left this week is nice to know, the reason somebody
-        # was refused is what was asked for.
+    limit = CHAT_ANSWER_WORDS_WITH_IDENTITY if "identity" in topics else CHAT_ANSWER_WORDS
+    if detail_at is not None and len(body.split()) > limit:
+        # The generic line is worth less than the answer, so their own refusal is the
+        # last thing to go: what is left this week is nice to know, the reason they were
+        # refused is what was asked for.
         del parts[detail_at]
         body = f"{opener}. " + " ".join(parts)
     return trim_words(body)

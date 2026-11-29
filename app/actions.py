@@ -21,7 +21,7 @@ import sqlite3
 from datetime import timedelta
 from typing import Any
 
-from . import claimants, connectors, db, inkbox, llm, scoring, vectors, voice
+from . import agents, claimants, connectors, db, inkbox, llm, scoring, vectors, voice
 from .intake import Claim
 
 log = logging.getLogger("lastslice.actions")
@@ -289,29 +289,17 @@ def _topics(text: str) -> tuple[str, ...]:
 
 def _chat_line(
     conn: sqlite3.Connection,
-    display_name: str,
+    claimant: sqlite3.Row,
     topics: tuple[str, ...] = (),
     question: str = "",
 ) -> str:
-    open_claims = int(conn.execute("SELECT COUNT(*) FROM claims WHERE status = 'held'").fetchone()[0] or 0)
-    total = int(conn.execute("SELECT COUNT(*) FROM ledger_entries").fetchone()[0] or 0)
-    denied = int(
-        conn.execute("SELECT COUNT(*) FROM ledger_entries WHERE verdict = 'deny'").fetchone()[0] or 0
-    )
-    # "What have you turned down" wants a refusal, so the newest denial leads and
-    # the newest row of any kind is only the fallback when nothing was refused.
-    last = conn.execute(
-        "SELECT reason FROM ledger_entries WHERE verdict = 'deny' ORDER BY id DESC LIMIT 1"
-    ).fetchone() or conn.execute("SELECT reason FROM ledger_entries ORDER BY id DESC LIMIT 1").fetchone()
-    ledger = {"total": total, "denied": denied, "last": last["reason"] if last else ""}
+    """Answer from this claimant's own agent: their record, their streak, their week."""
     return voice.chat_answer(
         question=question,
-        name=display_name,
-        week=scoring.week_state(conn),
-        open_claims=open_claims,
+        name=claimant["display_name"],
+        agent=agents.view(conn, claimant),
         url=os.environ.get("LAST_SLICE_PUBLIC_URL", "").strip(),
         topics=topics,
-        ledger=ledger,
     )
 
 
@@ -347,7 +335,7 @@ def _chat(
     now: Any,
 ) -> dict[str, Any]:
     """Somebody said hello. Log it, answer it, and spend no slice and no decision on it."""
-    line = _chat_line(conn, claimant["display_name"], _topics(claim.text or ""), claim.text or "")
+    line = _chat_line(conn, claimant, _topics(claim.text or ""), claim.text or "")
     stamp = now.isoformat(timespec="seconds")
     cur = conn.execute(
         "INSERT INTO claims(claimant_id, source, raw_text, ask_summary, category, stake, score, factors, "
@@ -391,6 +379,11 @@ def _chat(
     if reply_status == "sent":
         _record_message(conn, claim_id, source=claim.source, body=line, direction="outbound", now=now)
     claimants.sync_counters(conn, claimant["id"])
+    agents.remember(
+        conn,
+        claimant["id"],
+        f"They wrote: {(claim.text or '').strip()[:240]}\nYou answered: {line[:240]}",
+    )
     fresh = _get(conn, claim_id)
     assert fresh is not None
     return {
@@ -685,6 +678,13 @@ def _finish(
         (delivery, reply_status, reply_error, row["id"]),
     )
     conn.commit()
+    agents.remember(
+        conn,
+        fresh["claimant_id"],
+        f"You {'gave them this' if status in GRANTED_STATUSES else 'turned this down'} "
+        f"their ask for {fresh['category']}: "
+        f"{(fresh['ask_summary'] or fresh['raw_text'] or '')[:200]}",
+    )
     return {"claim": _get(conn, row["id"]), "delivery": delivery}
 
 
@@ -845,6 +845,7 @@ def claim_view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
             "claims_denied": row["claims_denied"],
         },
         "neighbours": neighbours,
+        "agent": agents.card(conn, row["claimant_id"]),
         "thread": thread(conn, row["id"]),
         "mail_message_id": row["mail_message_id"],
         "thread_ref": row["thread_ref"],

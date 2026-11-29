@@ -11,8 +11,13 @@ Two tiers, because they are asked for different work:
 * the cheap model reads the ask and reports category, stakes, and upside.
 
 The cheap tier is a reasoning model, which spends its budget thinking before it
-answers, so it gets room to finish and its reasoning channel is read when the
-content channel comes back empty.
+answers. That is worth it when the answer is JSON nobody reads: those callers get
+room to finish, and read the reasoning channel when the content channel is empty.
+Anything a person will read is the other way round. It asks for reasoning off,
+because a thinking model that is allowed to think spends its budget doing that and
+hands back an empty or half-written answer, and it reads the content channel only,
+because the scratchpad is where a model talks to itself ("we need answer in first
+person…") and that must never reach somebody's phone.
 """
 
 from __future__ import annotations
@@ -136,20 +141,42 @@ def _http(
     return decoded if isinstance(decoded, dict) else None
 
 
-def _text(result: dict[str, Any] | None) -> str | None:
+def _message(result: dict[str, Any] | None) -> dict[str, Any] | None:
     if not result:
         return None
     choices = result.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         return None
     message = choices[0].get("message")
-    if not isinstance(message, dict):
+    return message if isinstance(message, dict) else None
+
+
+def _field(message: dict[str, Any] | None, *names: str) -> str | None:
+    if not message:
         return None
-    for field in ("content", "reasoning_content", "reasoning"):
+    for field in names:
         value = message.get(field)
         if isinstance(value, str) and value.strip():
             return value.strip()
     return None
+
+
+def _content(result: dict[str, Any] | None) -> str | None:
+    """The answer itself, and nothing else.
+
+    Empty content is empty. A caller that writes to a person gets None and falls
+    back to the template, because the reasoning channel is not an answer.
+    """
+    return _field(_message(result), "content")
+
+
+def _scratchpad(result: dict[str, Any] | None) -> str | None:
+    """The answer, or the model's thinking when it spent the content budget doing that.
+
+    Only for callers that parse JSON out of it: a classifier that reasons its way to
+    ``{"kind": "chat"}`` has still answered.
+    """
+    return _field(_message(result), "content", "reasoning_content", "reasoning")
 
 
 def complete(
@@ -159,8 +186,22 @@ def complete(
     tier: str = "main",
     max_tokens: int = 220,
     temperature: float = 0.7,
+    timeout: float = TIMEOUT,
+    attempts: int = ATTEMPTS,
+    scratchpad: bool = True,
 ) -> str | None:
-    """One completion, one retry, then silence."""
+    """One completion, one retry, then silence.
+
+    ``timeout`` and ``attempts`` are for callers that cannot afford the full retry
+    window, such as an aside that may simply be skipped.
+
+    ``scratchpad`` is the whole difference between a call whose answer somebody reads
+    and one whose answer is parsed. Off, only the content channel counts, so silence
+    is silence rather than the model's notes to itself, and the cheap tier is also
+    asked to skip reasoning, because that Tier is the one that thinks its budget away.
+    The main tier is not sent the field: it has no "none", and a provider that rejects
+    the value would cost the reply rather than sharpen it.
+    """
     if not wired():
         return None
     body = {
@@ -172,11 +213,14 @@ def complete(
             {"role": "user", "content": prompt},
         ],
     }
-    for attempt in range(1, ATTEMPTS + 1):
-        answer = _text(_http("POST", chat_url(), body, headers(), timeout=TIMEOUT))
+    if not scratchpad and tier == "cheap":
+        body["reasoning_effort"] = "none"
+    read = _scratchpad if scratchpad else _content
+    for attempt in range(1, max(1, attempts) + 1):
+        answer = read(_http("POST", chat_url(), body, headers(), timeout=timeout))
         if answer:
             return answer
-        log.info("llm: %s tier came back empty (attempt %s/%s)", tier, attempt, ATTEMPTS)
+        log.info("llm: %s tier came back empty (attempt %s/%s)", tier, attempt, attempts)
     return None
 
 

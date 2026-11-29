@@ -230,6 +230,8 @@ h1, h2, h3, p, ul { margin: 0; }
 .card-ask { margin-top: 20px; font-size: 18.5px; line-height: 1.45; max-width: 52ch; }
 .card-reason { margin-top: 8px; color: var(--dim); font-size: 15.5px; max-width: 56ch; }
 
+.card-agent { margin-top: 8px; line-height: 1.7; text-transform: none; letter-spacing: 0.06em; }
+
 .bars { display: grid; grid-template-columns: 1fr 1fr; gap: 16px 28px; margin: 22px 0 14px; }
 .bar { display: flex; flex-direction: column; gap: 6px; }
 

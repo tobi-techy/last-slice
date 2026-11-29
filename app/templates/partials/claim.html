@@ -18,6 +18,9 @@
   {% if c.delivery %}
   <p class="delivery mono tiny{% if c.delivery.startswith('held') %} delivery-held{% elif c.reply_status == 'failed' %} delivery-failed{% endif %}">{{ c.delivery }}</p>
   {% endif %}
+  {% if c.agent %}
+  <p class="card-agent mono tiny dim">{{ c.agent.label }} &middot; {{ c.agent.turns }} turn{% if c.agent.turns != 1 %}s{% endif %}{% if c.agent.read %} &middot; {{ c.agent.read }}{% endif %}</p>
+  {% endif %}
 
   <div class="bars">
     {% for f in c.breakdown %}
