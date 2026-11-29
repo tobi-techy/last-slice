@@ -301,12 +301,29 @@ def refine(draft: str, *, pack: dict, name: str, ask: str) -> str:
     return refined.strip()
 
 
-def chat_line(*, name: str, week: dict, open_claims: int, url: str = "") -> str:
+SELF_LINE = (
+    "I'm Last Slice, the agent that decides what a week has room for. Every ask gets one "
+    "public verdict on the ledger with the name taken off, and anything that costs real "
+    "time waits for the person I work for."
+)
+
+
+def chat_line(
+    *,
+    name: str,
+    week: dict,
+    open_claims: int,
+    url: str = "",
+    topic: str = "",
+    ledger: dict | None = None,
+) -> str:
     """The immediate answer when a message is not an ask.
 
     Every number comes from the app's own state, because this is the one place the
     agent speaks before a human has read the draft, and a friendly reply carrying an
-    invented figure would be worse than no reply at all.
+    invented figure would be worse than no reply at all. ``topic`` picks which of
+    those numbers answers what was actually asked: a person asking what was turned
+    down gets the ledger back, not a hello.
     """
     first = first_name(name)
     left = int(week.get("slices_left", 0) or 0)
@@ -325,7 +342,38 @@ def chat_line(*, name: str, week: dict, open_claims: int, url: str = "") -> str:
         queue_line = "one message is waiting on a decision"
     else:
         queue_line = f"{open_claims} messages are waiting on a decision"
-    body = f"Hi {first}. {week_line}, and {queue_line}."
+    hours_left = max(
+        0.0,
+        float(week.get("capacity_hours", 0) or 0) - float(week.get("hours_committed", 0) or 0),
+    )
+    hours_phrase = (
+        f"{hours_left:g} hours of the week's capacity still open"
+        if hours_left >= 0.5
+        else "no hours of the week's capacity left"
+    )
+    record = ledger or {}
+    record_total = int(record.get("total", 0) or 0)
+    record_denied = int(record.get("denied", 0) or 0)
+    if topic == "identity":
+        body = f"Hi {first}. {SELF_LINE}"
+    elif topic == "ledger":
+        if record_total <= 0:
+            body = f"Hi {first}. The ledger is empty: nothing has been granted or refused yet."
+        else:
+            if record_denied == 0:
+                body = f"Hi {first}. The ledger's {record_total} verdicts so far all came back as a yes."
+            elif record_total == 1:
+                body = f"Hi {first}. The one verdict on the ledger so far came back as a no."
+            else:
+                body = f"Hi {first}. {record_denied} of the {record_total} verdicts on the ledger came back as a no."
+            if record.get("last"):
+                body += f" The most recent: {record['last']}"
+    elif topic == "budget":
+        body = f"Hi {first}. {week_line}, with {hours_phrase}."
+    elif topic == "status":
+        body = f"Hi {first}. Right now {queue_line}."
+    else:
+        body = f"Hi {first}. {week_line}, and {queue_line}."
     if url:
         body += f" If you want something from me, ask in a sentence and it lands at {url}."
     else:

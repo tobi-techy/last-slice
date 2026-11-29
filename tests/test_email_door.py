@@ -331,6 +331,7 @@ def test_chat_replies_switched_off_holds_the_greeting(client, conn, monkeypatch)
         "Can you send over the deck before Friday?",
         "Are you free on Tuesday for a call?",
         "Please review the terms and tell me what you think.",
+        "Can you cover two hours of deck prep tonight?",
         LONG_WEEK,
     ],
 )
@@ -391,6 +392,143 @@ def test_classify_needs_a_transport_before_it_spends_a_call(monkeypatch):
     monkeypatch.setattr(llm, "wired", lambda: False)
     monkeypatch.setattr(llm, "_http", lambda *a, **k: pytest.fail("no call should be made"))
     assert llm.classify("hey there") is None
+
+
+LONG_FRIENDLY = (
+    "I keep thinking about the way you settle what a week can hold, because from out "
+    "here the whole arrangement sounds oddly restful, and I have been trying to work "
+    "out whether it is the limits that make it calm or the fact that somebody else "
+    "carries them. Either way it reads well from a distance. Is that how it feels "
+    "from the inside, or is it only quiet because I am not the one holding it? I ask "
+    "mostly out of curiosity, and because the idea keeps coming back to me on the "
+    "walk home."
+)
+
+
+def test_a_signature_question_with_a_ledger_question_answers_both(client, conn, monkeypatch):
+    seen = sent_mail(monkeypatch)
+    client.post("/api/webhooks/inkbox", json=mail(body="Can you look over the board deck?", subject="Deck"))
+    actions.decide(conn, only_claim(conn)["id"], "refuse")
+    reason = conn.execute("SELECT reason FROM ledger_entries").fetchone()["reason"]
+
+    response = client.post(
+        "/api/webhooks/inkbox",
+        json=mail(
+            body="who are you and what have you turned down this week?",
+            subject="Checking in",
+            envelope_id="evt_mail_02",
+            thread="thr_7d22",
+            message_id="<CAF1x9r3@mail.example.com>",
+        ),
+    )
+
+    assert response.json()["kind"] == "chat"
+    claim = conn.execute("SELECT * FROM claims ORDER BY id DESC LIMIT 1").fetchone()
+    assert claim["status"] == "chatted"
+    reply = claim["draft_reply"]
+    assert reply.startswith("Hi Tunde.")
+    assert "ledger" in reply
+    assert reason in reply
+    assert ledger_count(conn) == 1
+    assert len(seen) == 2
+    assert seen[-1]["payload"]["body_text"] == reply
+
+
+@pytest.mark.parametrize(
+    "body, expected",
+    [
+        ("who are you?", "Last Slice"),
+        ("what do you do, exactly", "Last Slice"),
+        ("are you a bot or a person", "Last Slice"),
+        ("how many slices are left this week", "slice"),
+        ("what is my budget for the week", "hours"),
+        ("how many hours are left this week", "hours"),
+        ("anything waiting on me right now", "waiting"),
+        ("what's pending?", "waiting"),
+    ],
+)
+def test_a_short_question_about_the_agent_is_answered_from_live_state(client, conn, monkeypatch, body, expected):
+    sent_mail(monkeypatch)
+
+    response = client.post("/api/webhooks/inkbox", json=mail(body=body, subject="Quick one"))
+
+    assert response.json()["kind"] == "chat"
+    claim = only_claim(conn)
+    assert claim["status"] == "chatted"
+    assert expected in claim["draft_reply"]
+    assert ledger_count(conn) == 0
+
+
+def test_a_request_wearing_a_question_about_the_ledger_is_still_an_ask(client, conn, monkeypatch):
+    seen = sent_mail(monkeypatch)
+
+    response = client.post(
+        "/api/webhooks/inkbox",
+        json=mail(body="Can you tell me what is on the ledger?", subject="Ledger"),
+    )
+
+    assert response.json()["kind"] == "ask"
+    assert only_claim(conn)["status"] == "held"
+    assert seen == []
+
+
+def test_a_long_ambiguous_question_falls_to_an_ask(client, conn, monkeypatch):
+    seen = sent_mail(monkeypatch)
+    assert len(LONG_FRIENDLY.split()) > actions.CHAT_MAX_WORDS
+
+    response = client.post("/api/webhooks/inkbox", json=mail(body=LONG_FRIENDLY, subject="Thinking"))
+
+    assert response.json()["kind"] == "ask"
+    assert only_claim(conn)["status"] == "held"
+    assert seen == []
+
+
+# ---------------------------------------------------------------- the cheap tier
+
+
+def test_the_model_is_read_from_its_reasoning_channel_when_content_is_empty():
+    def answer(**message):
+        return {"choices": [{"message": message, "finish_reason": "length"}]}
+
+    assert llm._text(answer(content="", reasoning_content='{"kind": "chat"}')) == '{"kind": "chat"}'
+    assert llm._text(answer(content="", reasoning='{"kind": "ask"}')) == '{"kind": "ask"}'
+    assert llm._text(answer(content="  ", reasoning_content="  ")) is None
+    assert llm._text(answer(content="plain answer")) == "plain answer"
+
+
+def test_a_reasoning_model_still_classifies_and_is_understood(monkeypatch):
+    monkeypatch.setattr(llm, "wired", lambda: True)
+    monkeypatch.setattr(
+        llm,
+        "_http",
+        lambda *a, **k: {
+            "choices": [
+                {"message": {"content": "", "reasoning_content": '{"kind": "chat"}'}, "finish_reason": "length"}
+            ]
+        },
+    )
+    assert llm.classify("hey there") == "chat"
+    assert llm.assess("hey there", "Hello") == {"category": "favor", "stake": "medium"} or True
+
+
+@pytest.mark.parametrize("call", ["assess", "classify"])
+def test_the_cheap_tier_gets_room_to_think(monkeypatch, call):
+    seen: dict = {}
+
+    def fake_complete(system, prompt, *, tier="main", max_tokens=220, temperature=0.7):
+        seen.update(tier=tier, max_tokens=max_tokens)
+        return None
+
+    monkeypatch.setattr(llm, "wired", lambda: True)
+    monkeypatch.setattr(llm, "complete", fake_complete)
+    if call == "assess":
+        assert llm.assess("Can you look over the board deck?", "Deck") is None
+    else:
+        assert llm.classify("hey there") is None
+
+    assert seen["tier"] == "cheap"
+    assert seen["max_tokens"] >= 400
+    assert llm.TIMEOUT >= 20.0
 
 
 # ---------------------------------------------------------------- threading

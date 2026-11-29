@@ -264,16 +264,22 @@ only a `chat` one is answered immediately, in the thread it came from, without a
 desk click. The rules run cheapest first and every one of them leans towards `ask`:
 
 - the `chat_replies` setting is on (the desk has a checkbox for it),
-- the text is under 60 words and carries no request marker (`can you`, `please`,
-  `deadline`, `?`, and the rest of the table in `actions.REQUEST_MARKERS`),
+- the text is under 60 words and carries no marker that asks for something to be
+  done (`can you`, `please`, `deadline`, and the rest of `actions.ACTION_MARKERS`);
+  the softer ones — a bare `?`, `hours`, `budget` — only count once no topic rule
+  has claimed the message,
 - the keyword scorer filed it as no more than a favour,
+- the message asks about the agent itself, the ledger, the budget, or the queue
+  (`CHAT_TOPICS`), matched anywhere in the text rather than at the first word,
+  and is answered from live state,
 - a greeting pattern matches, or the cheap-tier model says so.
 
 Anything else, including a silent model, is an ask and waits for a person. A chat
 claim is stored with status `chatted` and a line of conversation, but it never
 reaches `_finish` and never publishes a ledger row: nothing was granted, refused,
 or spent, so a public row would be a fiction. Its reply can only quote numbers from
-this app's own state — the week's remaining slices and the size of the queue.
+this app's own state — the week's remaining slices and hours, the size of the
+queue, and the ledger's count of yes and no with its most recent reason.
 
 A chat that arrives inside a thread that already has an open card is appended to
 that card and gets no conversational reply, because the human is about to answer

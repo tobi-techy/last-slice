@@ -51,15 +51,57 @@ CHAT_PATTERNS = re.compile(
     re.I,
 )
 
-REQUEST_MARKERS = re.compile(
+# A request for action, loud enough to stop the conversation before any topic rule
+# gets a look: "can you tell me what's on the ledger" is an ask about the ledger.
+ACTION_MARKERS = re.compile(
     r"\b(can|could|would|will) you\b"
     r"|\b(are|do) you (able|free|available|happy|okay|ok|interested|open|willing|mind|think|have)\b"
     r"|\b(please|pls|plz)\b|\bneed\b|\bwanted\b|\basking\b|\bwondering\b|\bquestion\b"
     r"|\bthoughts\b|\badvice\b|\breview\b|\bhelp\b|\bsend\b|\bshare\b|\bjoin\b"
     r"|\bmeet\b|\bcall\b|\bbook\b|\bdeadline\b|\bby (monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b"
-    r"|\bintro\b|\bbudget\b|\binvoice\b|\bpay\b|\bdollars?\b|\bhours?\b|\bminutes?\b"
-    r"|\bslot\b|\bavailable\b|\bfree on\b|\bwhat time\b|\bwhen (can|could|are|do)\b|\?",
+    r"|\bintro\b|\binvoice\b|\bpay\b|\bdollars?\b|\bminutes?\b"
+    r"|\bslot\b|\bavailable\b|\bfree on\b|\bwhat time\b|\bwhen (can|could|are|do)\b",
     re.I,
+)
+
+# The same markers plus the softer words and a bare question mark, which only count
+# once no topic rule has claimed the message.
+REQUEST_MARKERS = re.compile(ACTION_MARKERS.pattern + r"|\bhours?\b|\bbudget\b|\?", re.I)
+
+CHAT_TOPICS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "ledger",
+        re.compile(
+            r"\bturn(ed|ing)? (it )?(down|away)\b|\bsaid no to\b|\bsay no to\b"
+            r"|\bledger\b|\brefus(e|ed|ing)\b|\bturned down\b",
+            re.I,
+        ),
+    ),
+    (
+        "budget",
+        re.compile(
+            r"\bhow many slices\b|\bslices? (left|remain|open)\b|\bhow much is left\b"
+            r"|\bmy budget\b|\bhow many hours (left|remain)\b|\bhours? (are |is )?left\b",
+            re.I,
+        ),
+    ),
+    (
+        "status",
+        re.compile(
+            r"\bwhat'?s pending\b|\bwhat is pending\b|\banything (waiting|pending)\b"
+            r"|\bwaiting on me\b|\bhow many asks\b|\bhow many (messages|claims)\b"
+            r"|\bwhat'?s in the queue\b",
+            re.I,
+        ),
+    ),
+    (
+        "identity",
+        re.compile(
+            r"\bwho are you\b|\bwhat are you\b|\bwhat is this\b|\bwhat do you do\b"
+            r"|\bwho is this\b|\bare you (a |an |the )?(bot|ai|human|real|person|robot)\b",
+            re.I,
+        ),
+    ),
 )
 
 FOLLOW_WINDOW_HOURS = 48
@@ -207,30 +249,62 @@ def _kind(conn: sqlite3.Connection, claim: Claim) -> str:
     Everything here leans towards ``ask``, because the failure that costs a person
     something is auto-answering a request for their time. Long text, any request
     marker, and any category the scorer already read as more than a favour all stop
-    the conversation and go to the desk. Only then does the cheap model get a vote,
-    and a greeting still catches the case where the model is silent.
+    the conversation and go to the desk. Past that guard, a short message asking
+    about the agent itself, the ledger, the budget, or the queue is answered at once
+    from live state: those are questions about this app, and no slice can be spent
+    on one, so they are read before the scorer's category. A greeting is answered
+    the same way. Only then does the cheap model get a vote, and a greeting still
+    catches the case where the model is silent.
     """
     if not db.setting_bool(conn, "chat_replies"):
         return "ask"
     text = (claim.text or "").strip()
     if not text:
         return "ask"
+    if len(text.split()) > CHAT_MAX_WORDS or ACTION_MARKERS.search(text):
+        return "ask"
+    if _topic(text):
+        return "chat"
     if (claim.category or "favor").lower() != "favor":
         return "ask"
-    if len(text.split()) > CHAT_MAX_WORDS or REQUEST_MARKERS.search(text):
+    if REQUEST_MARKERS.search(text):
         return "ask"
     if CHAT_PATTERNS.match(text):
         return "chat"
     return llm.classify(text, claim.subject or "") or "ask"
 
 
-def _chat_line(conn: sqlite3.Connection, display_name: str) -> str:
+def _topic(text: str) -> str:
+    """Which question a short message is asking, if any, straight from the rules.
+
+    Matched anywhere in the message rather than at the first word, because people
+    open with the thing that puzzles them ("who are you and what have you turned
+    down this week?") far more often than with a greeting. A message this quiet
+    still goes through the request-marker guard above before it can get here.
+    """
+    for topic, pattern in CHAT_TOPICS:
+        if pattern.search(text):
+            return topic
+    return ""
+
+
+def _chat_line(conn: sqlite3.Connection, display_name: str, topic: str = "") -> str:
     open_claims = int(conn.execute("SELECT COUNT(*) FROM claims WHERE status = 'held'").fetchone()[0] or 0)
+    ledger = None
+    if topic == "ledger":
+        total = int(conn.execute("SELECT COUNT(*) FROM ledger_entries").fetchone()[0] or 0)
+        denied = int(
+            conn.execute("SELECT COUNT(*) FROM ledger_entries WHERE verdict = 'deny'").fetchone()[0] or 0
+        )
+        last = conn.execute("SELECT reason FROM ledger_entries ORDER BY id DESC LIMIT 1").fetchone()
+        ledger = {"total": total, "denied": denied, "last": last["reason"] if last else ""}
     return voice.chat_line(
         name=display_name,
         week=scoring.week_state(conn),
         open_claims=open_claims,
         url=os.environ.get("LAST_SLICE_PUBLIC_URL", "").strip(),
+        topic=topic,
+        ledger=ledger,
     )
 
 
@@ -266,7 +340,7 @@ def _chat(
     now: Any,
 ) -> dict[str, Any]:
     """Somebody said hello. Log it, answer it, and spend no slice and no decision on it."""
-    line = _chat_line(conn, claimant["display_name"])
+    line = _chat_line(conn, claimant["display_name"], _topic(claim.text or ""))
     stamp = now.isoformat(timespec="seconds")
     cur = conn.execute(
         "INSERT INTO claims(claimant_id, source, raw_text, ask_summary, category, stake, score, factors, "
