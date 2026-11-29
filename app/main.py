@@ -229,6 +229,7 @@ def healthz():
             "stats": actions.stats(conn),
             "week": actions.week(conn),
             "connectors": connectors.status(),
+            "llm": llm.mode(),
             "thanksgiving": db.setting_bool(conn, "thanksgiving_mode"),
         }
     finally:

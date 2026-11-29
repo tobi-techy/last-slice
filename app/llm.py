@@ -69,16 +69,19 @@ def headers() -> dict[str, str]:
 _announced = False
 
 
+def mode() -> str:
+    """Which door is open, in words a deploy can read back over HTTP."""
+    if gateway_mode():
+        return "gateway (connector, no key)"
+    if api_key():
+        return "direct key"
+    return "unwired (deterministic path)"
+
+
 def announce() -> str:
     """Say once, at startup, which door is open, so a deploy can prove it."""
     global _announced
-    if gateway_mode():
-        mode = "gateway (connector, no key)"
-    elif api_key():
-        mode = "direct key"
-    else:
-        mode = "unwired (deterministic path)"
-    line = f"llm: {mode}, base {base_url()}"
+    line = f"llm: {mode()}, base {base_url()}"
     if not _announced:
         _announced = True
         log.info("%s", line)

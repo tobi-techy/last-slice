@@ -213,3 +213,19 @@ def test_a_gateway_error_falls_back_to_the_deterministic_path(monkeypatch, seam)
     assert llm.complete("s", "p") is None
     draft = "A template draft of a reasonable length that says the decision plainly and kindly."
     assert voice.refine(draft, pack={"name": "plain"}, name="Bisi", ask="a review") == draft
+
+
+def test_healthz_reports_which_door_is_open(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    monkeypatch.setenv("LLMAPI_BASE_URL", GATEWAY)
+    with TestClient(app) as client:
+        body = client.get("/healthz").json()
+    assert body["llm"].startswith("gateway")
+
+    monkeypatch.delenv("LLMAPI_BASE_URL")
+    with TestClient(app) as client:
+        body = client.get("/healthz").json()
+    assert body["llm"].startswith("unwired")

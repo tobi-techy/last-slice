@@ -79,8 +79,9 @@ The gateway has two modes. With `LLMAPI_API_KEY` set it sends
 `Authorization: Bearer …` to any OpenAI-compatible base. Pointed at a Sprites
 Custom API connector (`LLMAPI_BASE_URL` containing `/v1/gateway/`) it is wired
 with **no key on the Sprite at all** and sends no credential, because the Sprite
-identifies itself to the gateway. Startup logs one line naming the mode, so a
-deploy can prove which door is open.
+identifies itself to the gateway. Startup logs one line naming the mode, and
+`/healthz` reports it as `llm`, so a deploy can prove which door is open without
+reading logs.
 
 Every call has an eight-second timeout, exactly one retry, and silence on
 failure: the log says one line and the deterministic path finishes the job.
@@ -172,7 +173,7 @@ changes even when their relationship does.
 
 Verified on this machine, with the command in the repository history:
 
-- `pytest -q` passes — 93 tests over schema, scoring, identity, intake, voice,
+- `pytest -q` passes — 94 tests over schema, scoring, identity, intake, voice,
   ledger anonymity, the desk's decisions, and the connector, memory, and model
   layers against mocked transports.
 - `./scripts/seed.py` and `BASE_URL=… ./scripts/demo.sh` run clean end to end
