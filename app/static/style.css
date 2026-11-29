@@ -251,6 +251,7 @@ h1, h2, h3, p, ul { margin: 0; }
 
 .delivery { margin-top: 10px; padding-left: 10px; border-left: 1px solid var(--rule); color: var(--dim); }
 .delivery-held { border-left-color: var(--hold); color: var(--hold); }
+.delivery-failed { border-left-color: var(--deny); color: var(--deny); }
 
 .decide { margin-top: 8px; }
 

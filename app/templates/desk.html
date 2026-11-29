@@ -35,7 +35,7 @@
         <li>
           <span class="who">{{ c.name }}</span>
           <span class="mono tiny dim">{{ c.decided_at|clock }} &middot; {{ '%.1f'|format(c.score) }}</span>
-          <span class="mono tiny {% if c.status in ('sent', 'auto_granted') %}ok{% else %}no{% endif %}">{{ c.status|replace('_', ' ') }}{% if c.delivery and c.delivery.startswith('held') %} &middot; reply held{% endif %}</span>
+          <span class="mono tiny {% if c.status in ('sent', 'auto_granted') %}ok{% else %}no{% endif %}">{{ c.status|replace('_', ' ') }}{% if c.delivery and c.delivery.startswith('held') %} &middot; reply held{% elif c.reply_status == 'failed' %} &middot; reply failed{% endif %}</span>
         </li>
         {% else %}
         <li class="mono tiny dim">No decisions yet.</li>

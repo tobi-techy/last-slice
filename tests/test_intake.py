@@ -1,4 +1,4 @@
-"""Four doors, one record. Each door gets a realistic payload."""
+"""One record, whatever the door. Email, Slack, and GitHub live here; iMessage lives in test_inkbox.py."""
 
 from __future__ import annotations
 

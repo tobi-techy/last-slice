@@ -39,6 +39,11 @@ def isolated_state(monkeypatch, tmp_path):
         "LLMAPI_API_KEY",
         "LLM_API_KEY",
         "LAST_SLICE_CHEAP_MODEL",
+        "INKBOX_BASE_URL",
+        "INKBOX_API_KEY",
+        "INKBOX_AGENT_ID",
+        "INKBOX_OWN_NUMBERS",
+        "LAST_SLICE_PUBLIC_URL",
     ):
         monkeypatch.delenv(name, raising=False)
     connectors.reset_cache()

@@ -1,4 +1,4 @@
-"""The Sprite's one process: a desk, a ledger, four doors.
+"""The Sprite's one process: a desk, a ledger, five doors.
 
 FastAPI on a single port, Jinja templates rendered on the server, one small CSS
 file, and a few lines of JavaScript for the ledger's live rows. There is no build
@@ -20,7 +20,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from . import actions, claimants, connectors, db, intake, llm, scoring, voice
+from . import actions, claimants, connectors, db, inkbox, intake, llm, scoring, voice
 from . import __version__
 
 log = logging.getLogger("lastslice")
@@ -103,22 +103,26 @@ async def _payload(request: Request) -> dict[str, Any]:
 def _ingested(claim: intake.Claim) -> dict[str, Any]:
     conn = db.connect()
     try:
-        result = actions.ingest(conn, claim)
-        return {
-            "ok": True,
-            "claim_id": result["claim_id"],
-            "name": claim.name,
-            "category": claim.category,
-            "stake": claim.stake,
-            "score": result["evaluation"]["score"],
-            "verdict": result["evaluation"]["verdict"],
-            "status": result["status"],
-            "reason": result["evaluation"]["reason"],
-            "draft": result["claim"]["draft_reply"],
-            "delivery": result["delivery"],
-        }
+        return _record(conn, claim)
     finally:
         conn.close()
+
+
+def _record(conn, claim: intake.Claim) -> dict[str, Any]:
+    result = actions.ingest(conn, claim)
+    return {
+        "ok": True,
+        "claim_id": result["claim_id"],
+        "name": claim.name,
+        "category": claim.category,
+        "stake": claim.stake,
+        "score": result["evaluation"]["score"],
+        "verdict": result["evaluation"]["verdict"],
+        "status": result["status"],
+        "reason": result["evaluation"]["reason"],
+        "draft": result["claim"]["draft_reply"],
+        "delivery": result["delivery"],
+    }
 
 
 def _breakdown(factors: dict[str, Any]) -> list[dict[str, Any]]:
@@ -172,7 +176,7 @@ def _desk_context(conn) -> dict[str, Any]:
         "recent": actions.recent(conn),
         "stats": actions.stats(conn),
         "week": actions.week(conn),
-        "connectors": connectors.status(),
+        "connectors": {**connectors.status(), "imessage": inkbox.wired()},
         "relationships": sorted(claimants.RELATIONSHIP_WEIGHTS),
         "version": __version__,
         **_settings_payload(conn),
@@ -230,6 +234,13 @@ def healthz():
             "week": actions.week(conn),
             "connectors": connectors.status(),
             "llm": llm.mode(),
+            "imessage": {
+                "door": "inkbox",
+                "gateway": inkbox.gateway_mode(),
+                "mode": inkbox.mode(),
+                "identity": inkbox.agent_id(),
+                "events_remembered": inkbox.seen_events(conn),
+            },
             "thanksgiving": db.setting_bool(conn, "thanksgiving_mode"),
         }
     finally:
@@ -343,3 +354,21 @@ async def intake_github(request: Request):
 async def intake_manual(request: Request):
     _guard(request)
     return _ingested(intake.from_manual(await _payload(request)))
+
+
+@app.post("/api/webhooks/inkbox")
+async def webhook_inkbox(request: Request):
+    """Inkbox's `imessage.received` callback. Unsigned, so the envelope id is the guard."""
+    payload = await _payload(request)
+    envelope = str(payload.get("id") or "")
+    event_type = str(payload.get("event_type") or "")
+    conn = db.connect()
+    try:
+        if not inkbox.remember_event(conn, envelope, event_type):
+            return {"ok": True, "ignored": "already handled", "envelope": envelope}
+        claim = intake.from_inkbox(payload)
+        if claim is None:
+            return {"ok": True, "ignored": f"not an inbound text we file ({event_type or 'no event_type'})"}
+        return _record(conn, claim)
+    finally:
+        conn.close()

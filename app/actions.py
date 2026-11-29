@@ -19,7 +19,7 @@ import os
 import sqlite3
 from typing import Any
 
-from . import claimants, connectors, db, llm, scoring, vectors, voice
+from . import claimants, connectors, db, inkbox, llm, scoring, vectors, voice
 from .intake import Claim
 
 log = logging.getLogger("lastslice.actions")
@@ -66,14 +66,18 @@ def hours_for(category: str, stake: str) -> float:
 def _get(conn: sqlite3.Connection, claim_id: int) -> sqlite3.Row | None:
     return conn.execute(
         "SELECT c.*, cl.display_name, cl.relationship, cl.email AS claimant_email, "
+        "cl.phone, cl.imessage_conversation_id, "
         "cl.claims_made, cl.claims_granted, cl.claims_denied "
         "FROM claims c JOIN claimants cl ON cl.id = c.claimant_id WHERE c.id = ?",
         (claim_id,),
     ).fetchone()
 
 
-def _initial_status(conn: sqlite3.Connection, verdict: str, category: str) -> str:
+def _initial_status(conn: sqlite3.Connection, verdict: str, category: str, source: str = "") -> str:
     """When the agent may act alone, and when it must wait for a human."""
+    if source == "imessage":
+        # A text is answered only after a decision; a stranger's first one gets a receipt.
+        return HOLD
     if verdict == "grant":
         preapproved = {item.strip().lower() for item in db.setting_list(conn, "preapproved_categories")}
         if (category or "").lower() in preapproved:
@@ -99,6 +103,8 @@ def ingest(
         email=claim.email,
         handle=handle,
         relationship=claim.relationship,
+        phone=claim.phone,
+        conversation=claim.conversation,
     )
     category, stake, worth = claim.category, claim.stake, None
     if refine:
@@ -137,10 +143,14 @@ def ingest(
         pack=pack,
         seed=len(claim.text),
     )
-    if refine:
+    first_contact = int(claimant["claims_made"] or 0) == 0
+    if refine and not (claim.source == "imessage" and first_contact):
         draft = voice.refine(draft, pack=pack, name=claimant["display_name"], ask=claim.ask_summary)
+    if claim.source == "imessage" and first_contact:
+        # The one thing we ever send before a decision: a receipt and the ledger link.
+        draft = inkbox.opening_line(claimant["display_name"])
 
-    status = _initial_status(conn, evaluation["verdict"], claim.category)
+    status = _initial_status(conn, evaluation["verdict"], claim.category, claim.source)
     cur = conn.execute(
         "INSERT INTO claims(claimant_id, source, raw_text, ask_summary, category, stake, score, "
         "factors, verdict, reason, draft_reply, status, public_label, subject, created_at, external_ref) "
@@ -210,12 +220,21 @@ def _publish(conn: sqlite3.Connection, row: sqlite3.Row) -> int:
     return int(cur.lastrowid or 0)
 
 
-def _deliver(row: sqlite3.Row, status: str) -> str:
-    """Try every door this claim came through. Returns exactly what happened."""
+def _deliver(row: sqlite3.Row, status: str) -> tuple[str, str, str]:
+    """Try every door this claim came through. Returns (what happened, reply_status, reply_error)."""
     granted = status in GRANTED_STATUSES
     reply = row["draft_reply"]
     source = row["source"]
     delivered: list[str] = []
+
+    if source == "imessage":
+        conversation = row["imessage_conversation_id"] or ""
+        if not conversation:
+            return "held: drafted only, no iMessage thread on file", "", ""
+        ok, error = inkbox.send_reply(conversation, reply)
+        if ok:
+            return "sent: texted back", "sent", ""
+        return f"failed: {error}", "failed", error
 
     if source in ("email", "manual") and row["claimant_email"]:
         subject = row["subject"] or row["ask_summary"][:70]
@@ -239,10 +258,10 @@ def _deliver(row: sqlite3.Row, status: str) -> str:
             delivered.append("posted in Slack")
 
     if delivered:
-        return "sent: " + ", ".join(delivered)
+        return "sent: " + ", ".join(delivered), "", ""
     if source in ("email", "manual") and not row["claimant_email"]:
-        return "held: drafted only, no email address on file"
-    return "held: drafted only, channel not connected"
+        return "held: drafted only, no email address on file", "", ""
+    return "held: drafted only, channel not connected", "", ""
 
 
 def _finish(
@@ -273,8 +292,11 @@ def _finish(
     assert fresh is not None
     _publish(conn, fresh)
     claimants.sync_counters(conn, fresh["claimant_id"])
-    delivery = _deliver(fresh, status)
-    conn.execute("UPDATE claims SET delivery = ? WHERE id = ?", (delivery, row["id"]))
+    delivery, reply_status, reply_error = _deliver(fresh, status)
+    conn.execute(
+        "UPDATE claims SET delivery = ?, reply_status = ?, reply_error = ? WHERE id = ?",
+        (delivery, reply_status, reply_error, row["id"]),
+    )
     conn.commit()
     return {"claim": _get(conn, row["id"]), "delivery": delivery}
 
@@ -357,6 +379,7 @@ def pending(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     """The desk: everything waiting on a human, closest to the knife first."""
     rows = conn.execute(
         "SELECT c.*, cl.display_name, cl.relationship, cl.email AS claimant_email, "
+        "cl.phone, cl.imessage_conversation_id, "
         "cl.claims_made, cl.claims_granted, cl.claims_denied "
         "FROM claims c JOIN claimants cl ON cl.id = c.claimant_id "
         "WHERE c.status = 'held' ORDER BY c.score DESC, c.id DESC"
@@ -367,6 +390,7 @@ def pending(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 def recent(conn: sqlite3.Connection, limit: int = 10) -> list[dict[str, Any]]:
     rows = conn.execute(
         "SELECT c.*, cl.display_name, cl.relationship, cl.email AS claimant_email, "
+        "cl.phone, cl.imessage_conversation_id, "
         "cl.claims_made, cl.claims_granted, cl.claims_denied "
         "FROM claims c JOIN claimants cl ON cl.id = c.claimant_id "
         "WHERE c.status IN ('sent', 'auto_granted', 'denied') "
@@ -404,6 +428,10 @@ def claim_view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
         "decided_at": row["decided_at"],
         "decided_by": row["decided_by"],
         "delivery": row["delivery"],
+        "reply_status": row["reply_status"],
+        "reply_error": row["reply_error"],
+        "phone": row["phone"],
+        "conversation": row["imessage_conversation_id"],
         "external_ref": row["external_ref"],
         "hours": hours_for(row["category"], row["stake"]),
         "factors": factors,

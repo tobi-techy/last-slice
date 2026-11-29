@@ -1,9 +1,9 @@
 """Turning the outside world into one shape: a claim.
 
-Four doors, one record. Email arrives from an AgentMail webhook, Slack from an
-Events API callback, GitHub from an issue webhook, and anything else from a
-manual POST. Every door is normalised here so the scoring code never has to know
-where a request came from.
+Five doors, one record. Email arrives from an AgentMail webhook, Slack from an
+Events API callback, GitHub from an issue webhook, iMessage from an Inkbox
+webhook, and anything else from a manual POST. Every door is normalised here so
+the scoring code never has to know where a request came from.
 
 Nothing in this module is clever about the text: category and stakes come from
 keyword tables a judge can read in ten seconds. The agent's judgement lives in
@@ -15,6 +15,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from typing import Any
+
+from . import inkbox
 
 CATEGORIES = ("money", "intro", "review", "time", "event", "work", "support", "favor")
 
@@ -84,6 +86,8 @@ class Claim:
     repo: str = ""
     number: int | None = None
     channel: str = ""
+    phone: str = ""
+    conversation: str = ""
     raw: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -280,6 +284,63 @@ def from_manual(payload: dict[str, Any]) -> Claim:
         external_ref=str(payload.get("external_ref") or ""),
         repo=str(payload.get("repo") or ""),
         number=int(payload["number"]) if str(payload.get("number") or "").isdigit() else None,
+    )
+
+
+def from_inkbox(payload: dict[str, Any]) -> Claim | None:
+    """An Inkbox 'imessage.received' webhook, parsed defensively.
+
+    Everything here is optional at the wire level: a delivery with no contacts, no
+    conversation id or a null sender number is still a person who texted, so the
+    only reasons to drop one are that it is our own text echoed back, a group
+    message we cannot attribute, or nothing to read.
+    """
+    event_type = str(payload.get("event_type") or "")
+    if event_type != "imessage.received":
+        return None
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return None
+    message = data.get("message")
+    if not isinstance(message, dict):
+        return None
+    if str(message.get("direction") or "inbound").lower() != "inbound":
+        return None
+
+    address = str(message.get("sender_number") or message.get("remote_number") or "").strip()
+    phone = inkbox.normalise_number(address)
+    identity = phone or address.lower()
+    if identity and inkbox.is_ours(identity):
+        return None
+
+    content = str(message.get("content") or "").strip()
+    if not content:
+        return None
+
+    name = ""
+    contacts = data.get("contacts")
+    if isinstance(contacts, list):
+        for contact in contacts:
+            if isinstance(contact, dict) and str(contact.get("name") or "").strip():
+                name = str(contact["name"]).strip()
+                break
+
+    conversation = str(message.get("conversation_id") or "").strip()
+    envelope = str(payload.get("id") or "")
+    return _claim(
+        source="imessage",
+        text=content,
+        name=name or identity or "Someone",
+        phone=phone,
+        conversation=conversation,
+        handle=f"imessage:{identity}" if identity else "imessage:unknown",
+        external_ref=f"inkbox:{envelope}" if envelope else "",
+        raw={
+            "message_id": message.get("id", ""),
+            "conversation_id": conversation,
+            "is_group": bool(message.get("is_group")),
+            "remote_number": str(message.get("remote_number") or ""),
+        },
     )
 
 

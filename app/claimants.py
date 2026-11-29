@@ -102,6 +102,8 @@ def upsert_claimant(
     relationship: str | None = None,
     notes: str = "",
     tags: str = "",
+    phone: str = "",
+    conversation: str = "",
 ) -> sqlite3.Row:
     """Find a claimant by handle, or create them. Nobody arrives as a blank slate twice."""
     identity = handle or handle_for(name, email)
@@ -124,17 +126,31 @@ def upsert_claimant(
         conn.execute(
             "UPDATE claimants SET display_name = ?, email = COALESCE(NULLIF(?, ''), email), "
             "relationship = ?, notes = CASE WHEN ? = '' THEN notes ELSE ? END, "
-            "tags = CASE WHEN ? = '' THEN tags ELSE ? END WHERE id = ?",
-            (name or row["display_name"], email, relationship, notes, notes, tags, tags, row["id"]),
+            "tags = CASE WHEN ? = '' THEN tags ELSE ? END, "
+            "phone = COALESCE(NULLIF(?, ''), phone), "
+            "imessage_conversation_id = COALESCE(NULLIF(?, ''), imessage_conversation_id) "
+            "WHERE id = ?",
+            (
+                name or row["display_name"],
+                email,
+                relationship,
+                notes,
+                notes,
+                tags,
+                tags,
+                phone,
+                conversation,
+                row["id"],
+            ),
         )
         conn.commit()
         return conn.execute("SELECT * FROM claimants WHERE id = ?", (row["id"],)).fetchone()
 
     relationship = normalize_relationship(relationship)
     cur = conn.execute(
-        "INSERT INTO claimants(handle, display_name, email, relationship, notes, first_seen, tags) "
-        "VALUES(?, ?, ?, ?, ?, ?, ?)",
-        (identity, name or identity, email, relationship, notes, stamp, tags),
+        "INSERT INTO claimants(handle, display_name, email, relationship, notes, first_seen, tags, "
+        "phone, imessage_conversation_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (identity, name or identity, email, relationship, notes, stamp, tags, phone, conversation),
     )
     conn.commit()
     return conn.execute("SELECT * FROM claimants WHERE id = ?", (cur.lastrowid,)).fetchone()
