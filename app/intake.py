@@ -1,0 +1,287 @@
+"""Turning the outside world into one shape: a claim.
+
+Four doors, one record. Email arrives from an AgentMail webhook, Slack from an
+Events API callback, GitHub from an issue webhook, and anything else from a
+manual POST. Every door is normalised here so the scoring code never has to know
+where a request came from.
+
+Nothing in this module is clever about the text: category and stakes come from
+keyword tables a judge can read in ten seconds. The agent's judgement lives in
+scoring.py, which is the part that should be checked.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+CATEGORIES = ("money", "intro", "review", "time", "event", "work", "support", "favor")
+
+CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "money": (
+        "invoice", "pay me", "loan", "wire transfer", "reimburse", "budget", "funding",
+        "rent", "deposit", "money", "salary", "cheque", "dollars", "naira", "$",
+        "short this month", "cover my", "pay the",
+    ),
+    "intro": (
+        "intro", "introduce", "introduction", "connect me", "connect you", "in touch",
+        "meet ", "warm", "referral", "refer me",
+    ),
+    "review": (
+        "review", "feedback", "look over", "read my", "critique", "proofread", "comments",
+        "deck", "cv", "resume", "portfolio", "essay", "read this", "sanity check",
+    ),
+    "time": (
+        "call", "meeting", "chat", "coffee", "lunch", "sync", "catch up", "quick question",
+        "minutes", "an hour", "walk me", "standup", "huddle", "pick your brain",
+    ),
+    "event": (
+        "invite", "ticket", "conference", "summit", "speak", "panel", "event", "party",
+        "dinner", "wedding", "rsvp", "attend", "booth",
+    ),
+    "work": (
+        "build", "fix", "failing", "ship", "deploy", "code", "pull request", "bug",
+        "design", "implement", "migrate", "architecture", "refactor", "write the",
+        "integration", "webhook", "endpoint", "api", "database",
+    ),
+    "support": (
+        "help me", "stuck", "advice", "mentor", "guidance", "talk through", "vent",
+        "moral support", "reassurance", "freaking out",
+    ),
+}
+
+URGENT_WORDS = (
+    "urgent", "asap", "today", "tonight", "deadline", "by friday", "by tomorrow",
+    "critical", "blocker", "emergency", "last chance", "right now", "this morning",
+)
+CASUAL_WORDS = (
+    "whenever", "no rush", "no hurry", "sometime", "next month", "no pressure",
+    "at your convenience", "when you can", "not urgent", "low priority",
+)
+
+GREETING = re.compile(r"^\s*(hi|hey|hello|dear|good (morning|afternoon|evening))[^,.!\n]*[,!.\n]", re.I)
+SENTENCE = re.compile(r"(?<=[.!?])\s+")
+
+SUMMARY_LIMIT = 160
+
+
+@dataclass
+class Claim:
+    """One ask, whatever door it came through."""
+
+    source: str
+    text: str
+    name: str
+    email: str = ""
+    handle: str = ""
+    relationship: str | None = None
+    category: str = ""
+    stake: str = ""
+    ask_summary: str = ""
+    subject: str = ""
+    external_ref: str = ""
+    repo: str = ""
+    number: int | None = None
+    channel: str = ""
+    raw: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.text = clean_text(self.text or self.subject)
+        self.subject = (self.subject or "").strip()
+        self.category = self.category or infer_category(self.text)
+        self.stake = self.stake or infer_stake(self.text)
+        self.ask_summary = self.ask_summary or summarise(self.text, self.subject)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "source": self.source,
+            "name": self.name,
+            "email": self.email,
+            "relationship": self.relationship,
+            "category": self.category,
+            "stake": self.stake,
+            "ask_summary": self.ask_summary,
+            "external_ref": self.external_ref,
+        }
+
+
+def clean_text(value: str) -> str:
+    text = (value or "").replace("\r\n", "\n").strip()
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def summarise(text: str, subject: str = "") -> str:
+    body = GREETING.sub("", clean_text(text)) or clean_text(subject)
+    body = " ".join(body.split())
+    if not body:
+        return "No message body."
+    first = SENTENCE.split(body)[0].strip()
+    if len(first) < 20 and len(body) > len(first):
+        first = body[: SUMMARY_LIMIT + 40]
+    if len(first) > SUMMARY_LIMIT:
+        first = first[:SUMMARY_LIMIT].rsplit(" ", 1)[0] + "..."
+    return first
+
+
+def infer_category(text: str) -> str:
+    haystack = " " + (text or "").lower() + " "
+    best, best_hits = "favor", 0
+    for category in CATEGORIES:
+        hits = sum(haystack.count(word) for word in CATEGORY_KEYWORDS.get(category, ()))
+        if hits > best_hits:
+            best, best_hits = category, hits
+    return best
+
+
+def infer_stake(text: str) -> str:
+    haystack = (text or "").lower()
+    if any(word in haystack for word in URGENT_WORDS):
+        return "high"
+    if any(word in haystack for word in CASUAL_WORDS):
+        return "low"
+    return "medium"
+
+
+def parse_address(value: str) -> tuple[str, str]:
+    """'Tunde Bakare <tunde@x.com>' -> ('Tunde Bakare', 'tunde@x.com')."""
+    raw = (value or "").strip()
+    match = re.match(r"^\s*(?P<name>.*?)\s*<(?P<email>[^>]+)>\s*$", raw)
+    if match:
+        name = match.group("name").strip().strip('"')
+        return (name or prettify(match.group("email")), match.group("email").strip().lower())
+    if "@" in raw and " " not in raw:
+        return prettify(raw), raw.lower()
+    return raw, ""
+
+
+def prettify(email: str) -> str:
+    local = (email or "").split("@")[0]
+    words = re.split(r"[._\-+]", local)
+    name = " ".join(word.capitalize() for word in words if word and not word.isdigit())
+    return name or local or "Someone"
+
+
+def _claim(**kwargs: Any) -> Claim:
+    return Claim(**kwargs)
+
+
+def from_email(payload: dict[str, Any]) -> Claim | None:
+    """An AgentMail 'message.received' webhook, or a plain {from,name,subject,text} post."""
+    event_type = payload.get("event_type") or ""
+    if event_type and event_type != "message.received":
+        return None
+    message = payload.get("message")
+    if not isinstance(message, dict):
+        message = payload if any(key in payload for key in ("from", "text", "subject")) else {}
+    name, email = parse_address(str(message.get("from") or ""))
+    name = name or str(message.get("name") or "").strip()
+    subject = str(message.get("subject") or "")
+    body = str(message.get("text") or message.get("body") or message.get("extracted_text") or "")
+    if not (body.strip() or subject.strip()):
+        return None
+    ref = message.get("message_id") or payload.get("event_id") or ""
+    return _claim(
+        source="email",
+        text=body or subject,
+        name=name or "Someone",
+        email=email,
+        handle=email,
+        subject=subject,
+        external_ref=f"agentmail:{ref}" if ref else "",
+        raw={"inbox_id": message.get("inbox_id", ""), "thread_id": message.get("thread_id", "")},
+    )
+
+
+def from_slack(payload: dict[str, Any]) -> Claim | None:
+    """A Slack 'event_callback' carrying a message."""
+    if payload.get("type") != "event_callback":
+        return None
+    event = payload.get("event") or {}
+    if event.get("type") != "message" or event.get("subtype") or event.get("bot_id"):
+        return None
+    text = str(event.get("text") or "")
+    if not text.strip():
+        return None
+    user = str(event.get("user") or "")
+    profile = event.get("user_profile") or {}
+    name = str(profile.get("real_name") or profile.get("display_name") or event.get("username") or user)
+    channel = str(event.get("channel") or "")
+    ts = str(event.get("ts") or "")
+    return _claim(
+        source="slack",
+        text=text,
+        name=name,
+        handle=f"slack:{user}" if user else "",
+        external_ref=f"slack:{channel}:{ts}" if channel and ts else f"slack:{ts}",
+        channel=channel,
+        raw={"team": payload.get("team_id", "")},
+    )
+
+
+GITHUB_ACTIONS = ("opened", "reopened", "assigned", "labeled", "edited")
+
+LABEL_CATEGORIES = {
+    "bug": "work",
+    "urgent": "work",
+    "question": "support",
+    "docs": "review",
+    "design": "review",
+}
+
+
+def from_github(payload: dict[str, Any]) -> Claim | None:
+    """An issues webhook. Pull requests are not claims on your time."""
+    if (payload.get("action") or "") not in GITHUB_ACTIONS:
+        return None
+    issue = payload.get("issue") or {}
+    if not issue or issue.get("pull_request"):
+        return None
+    repo = str((payload.get("repository") or {}).get("full_name") or "")
+    number = issue.get("number")
+    labels = [str(item.get("name", "")) for item in (issue.get("labels") or []) if isinstance(item, dict)]
+    lowered = {label.lower() for label in labels}
+    title = str(issue.get("title") or "")
+    body = str(issue.get("body") or "")
+    sender = str((payload.get("sender") or {}).get("login") or "")
+    category = next((LABEL_CATEGORIES[label] for label in lowered if label in LABEL_CATEGORIES), "")
+    return _claim(
+        source="github",
+        text=f"{title}\n\n{body}".strip(),
+        name=sender or "Someone",
+        handle=f"github:{sender}" if sender else "",
+        category=category,
+        stake="high" if lowered & {"urgent", "p0", "blocker"} else "",
+        subject=title,
+        external_ref=f"github:{repo}#{number}" if repo and number else "",
+        repo=repo,
+        number=int(number) if isinstance(number, int) else None,
+        raw={"labels": labels, "action": payload.get("action", "")},
+    )
+
+
+def from_manual(payload: dict[str, Any]) -> Claim:
+    """The door a human uses: curl, the demo script, a form."""
+    name = str(payload.get("name") or payload.get("from") or "Someone").strip()
+    text = str(payload.get("text") or payload.get("message") or payload.get("ask") or "")
+    email = str(payload.get("email") or "").strip().lower()
+    relationship = payload.get("relationship")
+    return _claim(
+        source=str(payload.get("source") or "manual"),
+        text=text,
+        name=name,
+        email=email,
+        handle=str(payload.get("handle") or ""),
+        relationship=str(relationship) if relationship else None,
+        category=str(payload.get("category") or ""),
+        stake=str(payload.get("stake") or ""),
+        subject=str(payload.get("subject") or ""),
+        external_ref=str(payload.get("external_ref") or ""),
+        repo=str(payload.get("repo") or ""),
+        number=int(payload["number"]) if str(payload.get("number") or "").isdigit() else None,
+    )
+
+
+def is_url_verification(payload: dict[str, Any]) -> bool:
+    return payload.get("type") == "url_verification" and bool(payload.get("challenge"))

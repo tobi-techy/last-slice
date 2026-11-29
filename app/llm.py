@@ -1,0 +1,171 @@
+"""The optional brain: an OpenAI-compatible gateway, on two tiers.
+
+Everything here returns None when no key is wired or the call fails. The
+deterministic score and the template voice are the tested default; a model only
+ever sharpens what they already decided, so a dead gateway costs one log line
+and nothing else.
+
+Two tiers, because they are asked for different work:
+
+* the main model words the replies and the one-sentence ledger reason,
+* the cheap model reads the ask and reports category, stakes, and upside.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+from typing import Any
+
+import httpx
+
+from .scoring import CATEGORY_UPSIDE, STAKES
+
+log = logging.getLogger("lastslice.llm")
+
+DEFAULT_BASE = "https://api.llmapi.ai/v1"
+DEFAULT_MODEL = "claude-sonnet-5-5"
+DEFAULT_CHEAP_MODEL = "deepseek-v4.1-flash-1017"
+TIMEOUT = 8.0
+ATTEMPTS = 2
+
+_ASSESS_SYSTEM = (
+    "You classify one request sent to a busy person. Reply with JSON only, no prose: "
+    '{"category": "<one of %s>", "stake": "<low|medium|high>", "upside": <0.0-1.0>}. '
+    "Upside is how much the person asking stands to gain, not how much they want it."
+) % ", ".join(sorted(CATEGORY_UPSIDE))
+
+
+def base_url() -> str:
+    return (os.environ.get("LLMAPI_BASE_URL") or DEFAULT_BASE).rstrip("/")
+
+
+def api_key() -> str:
+    return (os.environ.get("LLMAPI_API_KEY") or os.environ.get("LLM_API_KEY") or "").strip()
+
+
+def wired() -> bool:
+    return bool(api_key())
+
+
+def model() -> str:
+    return (os.environ.get("LAST_SLICE_MODEL") or DEFAULT_MODEL).strip() or DEFAULT_MODEL
+
+
+def cheap_model() -> str:
+    return (os.environ.get("LAST_SLICE_CHEAP_MODEL") or DEFAULT_CHEAP_MODEL).strip() or DEFAULT_CHEAP_MODEL
+
+
+def _http(
+    method: str,
+    url: str,
+    payload: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    *,
+    timeout: float | None = None,
+) -> dict[str, Any] | None:
+    """The single network seam, so a test can stand in for the gateway."""
+    try:
+        with httpx.Client(timeout=timeout or TIMEOUT) as client:
+            response = client.request(method.upper(), url, json=payload, headers=headers or {})
+    except httpx.HTTPError as exc:
+        log.info("llm: %s failed: %s", url, exc)
+        return None
+    if response.status_code >= 400:
+        log.info("llm: %s returned %s: %s", url, response.status_code, response.text[:160])
+        return None
+    if not response.content:
+        return {}
+    try:
+        decoded = response.json()
+    except ValueError:
+        return None
+    return decoded if isinstance(decoded, dict) else None
+
+
+def _text(result: dict[str, Any] | None) -> str | None:
+    if not result:
+        return None
+    choices = result.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return None
+    message = choices[0].get("message")
+    content = (message or {}).get("content") if isinstance(message, dict) else None
+    return content.strip() if isinstance(content, str) and content.strip() else None
+
+
+def complete(
+    system: str,
+    prompt: str,
+    *,
+    tier: str = "main",
+    max_tokens: int = 220,
+    temperature: float = 0.7,
+) -> str | None:
+    """One completion, one retry, then silence."""
+    if not wired():
+        return None
+    body = {
+        "model": cheap_model() if tier == "cheap" else model(),
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": prompt},
+        ],
+    }
+    url = f"{base_url()}/chat/completions"
+    headers = {"Authorization": f"Bearer {api_key()}"}
+    for attempt in range(1, ATTEMPTS + 1):
+        answer = _text(_http("POST", url, body, headers, timeout=TIMEOUT))
+        if answer:
+            return answer
+        log.info("llm: %s tier came back empty (attempt %s/%s)", tier, attempt, ATTEMPTS)
+    return None
+
+
+def _parsed(text: str | None) -> dict[str, Any] | None:
+    if not text:
+        return None
+    body = text.strip()
+    if body.startswith("```"):
+        body = body.strip("`")
+        if body.lower().startswith("json"):
+            body = body[4:]
+    start, end = body.find("{"), body.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        decoded = json.loads(body[start : end + 1])
+    except ValueError:
+        return None
+    return decoded if isinstance(decoded, dict) else None
+
+
+def assess(text: str, subject: str = "") -> dict[str, Any] | None:
+    """Cheap tier: category, stakes, and how much the ask is actually worth.
+
+    Returns only values the deterministic scorer already understands, or None.
+    """
+    if not wired() or not (text or subject):
+        return None
+    prompt = f"Subject: {subject}\n\nMessage:\n{text}"[:4000]
+    raw = _parsed(complete(_ASSESS_SYSTEM, prompt, tier="cheap", max_tokens=120, temperature=0.2))
+    if not raw:
+        return None
+    category = str(raw.get("category") or "").strip().lower()
+    stake = str(raw.get("stake") or "").strip().lower()
+    if category not in CATEGORY_UPSIDE:
+        log.info("llm: dropped unknown category %r", category[:40])
+        return None
+    if stake not in STAKES:
+        stake = "medium"
+    verdict: dict[str, Any] = {"category": category, "stake": stake}
+    try:
+        upside = float(raw.get("upside"))
+    except (TypeError, ValueError):
+        upside = None
+    if upside is not None:
+        verdict["upside"] = max(0.0, min(1.0, upside))
+    return verdict
