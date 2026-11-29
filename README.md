@@ -75,6 +75,13 @@ speaks to any OpenAI-compatible gateway (`LLMAPI_BASE_URL`, default
   reading replaces the keyword heuristics, and the score records
   `upside_source: llm` so a decision can always be traced to its source.
 
+The gateway has two modes. With `LLMAPI_API_KEY` set it sends
+`Authorization: Bearer …` to any OpenAI-compatible base. Pointed at a Sprites
+Custom API connector (`LLMAPI_BASE_URL` containing `/v1/gateway/`) it is wired
+with **no key on the Sprite at all** and sends no credential, because the Sprite
+identifies itself to the gateway. Startup logs one line naming the mode, so a
+deploy can prove which door is open.
+
 Every call has an eight-second timeout, exactly one retry, and silence on
 failure: the log says one line and the deterministic path finishes the job.
 
@@ -165,7 +172,7 @@ changes even when their relationship does.
 
 Verified on this machine, with the command in the repository history:
 
-- `pytest -q` passes — 90 tests over schema, scoring, identity, intake, voice,
+- `pytest -q` passes — 93 tests over schema, scoring, identity, intake, voice,
   ledger anonymity, the desk's decisions, and the connector, memory, and model
   layers against mocked transports.
 - `./scripts/seed.py` and `BASE_URL=… ./scripts/demo.sh` run clean end to end
@@ -180,6 +187,10 @@ its health poll is the only honest proof), and live calls to the model gateway
 and Pinecone (no keys in this environment; their request shapes are pinned by
 tests, and the fallback path is the one exercised end to end). Both are one
 command away and neither blocks the demo.
+
+OpenRouter is wired but not the live path for this entry: that account returns
+`402 insufficient credits`, so every reply it would have rewritten comes from the
+template, which is the path the tests cover anyway.
 
 ## Doors that need more than a key
 

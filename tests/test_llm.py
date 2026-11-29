@@ -175,3 +175,41 @@ def test_ingest_without_a_key_is_the_deterministic_path(monkeypatch, seam):
     assert factors["upside_source"] == "heuristic"
     assert factors["upside"] == round(scoring.upside_for("review", "medium"), 3)
     assert seam.calls == []
+
+
+GATEWAY = "https://api.sprites.dev/v1/gateway/custom_api/X2YGHCgzisOdcuLQueIr8g"
+
+
+def test_a_connector_gateway_is_wired_with_no_key_at_all(monkeypatch, seam):
+    monkeypatch.setenv("LLMAPI_BASE_URL", GATEWAY)
+    seam.queue.append(answer("Through the connector."))
+
+    assert llm.wired() is True
+    assert llm.gateway_mode() is True
+    assert llm.complete("s", "p") == "Through the connector."
+
+    sent = seam.calls[0]
+    assert sent["url"] == f"{GATEWAY}/v1/chat/completions"
+    assert sent["headers"] == {}
+    assert "announce" in dir(llm)
+    assert "gateway" in llm.announce()
+
+
+def test_a_direct_key_still_builds_the_same_request_as_before(monkeypatch, seam):
+    wire(monkeypatch)
+    monkeypatch.setenv("LLMAPI_BASE_URL", "https://api.llmapi.ai/v1")
+    seam.queue.append(answer("Direct."))
+
+    assert llm.complete("s", "p") == "Direct."
+    assert llm.gateway_mode() is False
+    assert seam.calls[0]["url"] == "https://api.llmapi.ai/v1/chat/completions"
+    assert seam.calls[0]["headers"] == {"Authorization": "Bearer sk-llm-test"}
+
+
+def test_a_gateway_error_falls_back_to_the_deterministic_path(monkeypatch, seam):
+    monkeypatch.setenv("LLMAPI_BASE_URL", GATEWAY)
+    seam.queue = [None] * llm.ATTEMPTS
+
+    assert llm.complete("s", "p") is None
+    draft = "A template draft of a reasonable length that says the decision plainly and kindly."
+    assert voice.refine(draft, pack={"name": "plain"}, name="Bisi", ask="a review") == draft

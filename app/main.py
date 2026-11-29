@@ -20,7 +20,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from . import actions, claimants, connectors, db, intake, scoring, voice
+from . import actions, claimants, connectors, db, intake, llm, scoring, voice
 from . import __version__
 
 log = logging.getLogger("lastslice")
@@ -65,6 +65,7 @@ templates.env.filters["when"] = _when
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     db.init_db()
+    llm.announce()
     log.info("last slice ready at %s", db.db_path())
     yield
 

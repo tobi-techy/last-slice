@@ -45,8 +45,44 @@ def api_key() -> str:
     return (os.environ.get("LLMAPI_API_KEY") or os.environ.get("LLM_API_KEY") or "").strip()
 
 
+def gateway_mode() -> bool:
+    """A Sprites Custom API connector: the Sprite identifies itself, so no key."""
+    return "/v1/gateway/" in base_url()
+
+
 def wired() -> bool:
-    return bool(api_key())
+    return bool(api_key()) or gateway_mode()
+
+
+def chat_url() -> str:
+    base = base_url()
+    if gateway_mode() and not base.endswith("/v1"):
+        return f"{base}/v1/chat/completions"
+    return f"{base}/chat/completions"
+
+
+def headers() -> dict[str, str]:
+    """A gateway call carries no credential; a direct call carries the key."""
+    return {} if gateway_mode() else {"Authorization": f"Bearer {api_key()}"}
+
+
+_announced = False
+
+
+def announce() -> str:
+    """Say once, at startup, which door is open, so a deploy can prove it."""
+    global _announced
+    if gateway_mode():
+        mode = "gateway (connector, no key)"
+    elif api_key():
+        mode = "direct key"
+    else:
+        mode = "unwired (deterministic path)"
+    line = f"llm: {mode}, base {base_url()}"
+    if not _announced:
+        _announced = True
+        log.info("%s", line)
+    return line
 
 
 def model() -> str:
@@ -115,10 +151,8 @@ def complete(
             {"role": "user", "content": prompt},
         ],
     }
-    url = f"{base_url()}/chat/completions"
-    headers = {"Authorization": f"Bearer {api_key()}"}
     for attempt in range(1, ATTEMPTS + 1):
-        answer = _text(_http("POST", url, body, headers, timeout=TIMEOUT))
+        answer = _text(_http("POST", chat_url(), body, headers(), timeout=TIMEOUT))
         if answer:
             return answer
         log.info("llm: %s tier came back empty (attempt %s/%s)", tier, attempt, ATTEMPTS)
