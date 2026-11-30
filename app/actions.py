@@ -379,11 +379,15 @@ def _chat(
     if reply_status == "sent":
         _record_message(conn, claim_id, source=claim.source, body=line, direction="outbound", now=now)
     claimants.sync_counters(conn, claimant["id"])
-    agents.remember(
-        conn,
-        claimant["id"],
-        f"They wrote: {(claim.text or '').strip()[:240]}\nYou answered: {line[:240]}",
-    )
+    if claim.source != "inbox":
+        # Mail read through the inbox reader stays in the process that read it: a
+        # memory line written from it would show up on a public card the next time
+        # this person writes through a door that is allowed to answer.
+        agents.remember(
+            conn,
+            claimant["id"],
+            f"They wrote: {(claim.text or '').strip()[:240]}\nYou answered: {line[:240]}",
+        )
     fresh = _get(conn, claim_id)
     assert fresh is not None
     return {
@@ -678,13 +682,16 @@ def _finish(
         (delivery, reply_status, reply_error, row["id"]),
     )
     conn.commit()
-    agents.remember(
-        conn,
-        fresh["claimant_id"],
-        f"You {'gave them this' if status in GRANTED_STATUSES else 'turned this down'} "
-        f"their ask for {fresh['category']}: "
-        f"{(fresh['ask_summary'] or fresh['raw_text'] or '')[:200]}",
-    )
+    if fresh["source"] != "inbox":
+        # Same rule as the chat path: nothing read from the owner's mailbox is
+        # summarised anywhere a public page can reach it.
+        agents.remember(
+            conn,
+            fresh["claimant_id"],
+            f"You {'gave them this' if status in GRANTED_STATUSES else 'turned this down'} "
+            f"their ask for {fresh['category']}: "
+            f"{(fresh['ask_summary'] or fresh['raw_text'] or '')[:200]}",
+        )
     return {"claim": _get(conn, row["id"]), "delivery": delivery}
 
 

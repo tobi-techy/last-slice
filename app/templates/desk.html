@@ -86,6 +86,37 @@
       </section>
 
       <section class="panel">
+        <h3>Inbox</h3>
+        {% if inbox.wired %}
+        <div class="conns">
+          <div class="conn">
+            <span><span class="dot on"></span>gmail</span>
+            <span>read-only</span>
+          </div>
+        </div>
+        <ul class="recent">
+          {% for m in inbox.rows %}
+          <li>
+            <span class="mono tiny dim">{{ '%02d'|format(m.n) }}</span>
+            <span class="mono tiny">{{ '%.1f'|format(m.score) }}</span>
+            <span class="mono tiny {% if m.filed %}ok{% else %}no{% endif %}">{% if m.filed %}filed &middot; {{ '%.1f'|format(m.hours) }}h{% else %}not an ask{% endif %}</span>
+            <span class="mono tiny dim">{{ m.when|clock }}</span>
+          </li>
+          {% else %}
+          <li class="mono tiny dim">Nothing read yet.</li>
+          {% endfor %}
+        </ul>
+        <p class="panel-line mono tiny dim">{{ inbox.read }} read &middot; {{ inbox.filed }} filed{% if inbox.last_poll %} &middot; last look {{ inbox.last_poll|clock }}{% endif %}</p>
+        {% if inbox.last_error %}
+        <p class="panel-line mono tiny no">{{ inbox.last_error }}</p>
+        {% endif %}
+        <p class="panel-line mono tiny dim">Read-only: one Gmail list call every {{ (inbox.poll_seconds / 60)|round(0)|int }} minutes. No subject, sender or body is ever on this page.</p>
+        {% else %}
+        <p class="panel-line mono tiny dim">Not connected. A read-only Gmail reader needs COMPOSIO_BASE_URL and COMPOSIO_CONNECTED_ACCOUNT_ID.</p>
+        {% endif %}
+      </section>
+
+      <section class="panel">
         <h3>Voice and limits</h3>
         <form method="post" action="/desk/settings" class="stack">
           <label class="check"><input type="checkbox" name="thanksgiving_mode" value="1"{% if thanksgiving %} checked{% endif %}> <span>Thanksgiving Mode</span></label>

@@ -177,10 +177,10 @@ changes even when their relationship does.
 
 Verified on this machine, with the command in the repository history:
 
-- `pytest -q` passes — 156 tests over schema, scoring, identity, intake, voice,
+- `pytest -q` passes — 236 tests over schema, scoring, identity, intake, voice,
   ledger anonymity, the desk's decisions, the iMessage and email doors, the
-  chat/ask classifier, and the connector, memory, and model layers against mocked
-  transports.
+  read-only inbox, the chat/ask classifier, and the connector, memory, and model
+  layers against mocked transports.
 - `./scripts/seed.py` and `BASE_URL=… ./scripts/demo.sh` run clean end to end
   against a live uvicorn on the same code.
 - `./deploy/sprite.sh --dry-run` prints the exact commands, and the deploy path
@@ -197,6 +197,13 @@ command away and neither blocks the demo.
 OpenRouter is wired but not the live path for this entry: that account returns
 `402 insufficient credits`, so every reply it would have rewritten comes from the
 template, which is the path the tests cover anyway.
+
+The inbox reader has not been run against a live Composio account: neither
+`COMPOSIO_BASE_URL` nor `COMPOSIO_CONNECTED_ACCOUNT_ID` exists here, so its
+request shapes, unwrapping, dedupe, redaction, and filing are pinned by three
+recorded Gmail responses under `tests/fixtures/inbox/` instead. The one thing
+that cannot be checked that way is whether the deployed gateway accepts the call
+exactly as the fixtures assume.
 
 ## The iMessage door
 
@@ -255,6 +262,50 @@ envelope id makes a replay free.
 
 `INKBOX_MAILBOX` names the address (`slice-ai@inkboxmail.com` by default), and it
 shows up under `email` on `/healthz` beside `wired` and `chat_replies`.
+
+## The read-only inbox
+
+The owner's own mailbox is a door that can only read. `app/inbox.py` makes one
+Gmail list call through the Composio gateway, files what reads like an ask through
+the same intake path every other door uses, and never writes, sends, drafts,
+labels, or archives anything: the mailbox belongs to the person whose slice is
+being spent, so the tool that spends it may look but not touch.
+
+Two variables wire it, both from the deploy:
+
+    COMPOSIO_BASE_URL                 the gateway base, used exactly as given
+    COMPOSIO_CONNECTED_ACCOUNT_ID     the connected account holding the Gmail grant
+
+    POST {COMPOSIO_BASE_URL}/tools/execute/GMAIL_FETCH_EMAILS
+    {"connected_account_id": "…",
+     "arguments": {"max_results": 20, "query": "in:inbox newer_than:7d", "verbose": true}}
+
+The base is joined, not rebuilt: whether it already ends in a version suffix is the
+deploy's business. The tool slug is discovered once from
+`GET {base}/tools?tool_slugs=GMAIL_FETCH_EMAILS` and falls back to the known slug,
+so a discovery failure costs nothing. `INBOX_QUERY` overrides the search,
+`INBOX_POLL_SECONDS` sets the interval (300 by default, `0` switches the loop off
+while leaving the panel wired), and `INBOX_OWN_ADDRESSES` lists any other address
+that is us. Our own mail and anything labelled `SENT` or `DRAFT` is skipped.
+
+Messages are remembered by Gmail's own message id in `inbox_messages`, so a
+restart, a second poll, or a second process can never file the same ask twice.
+Every message read is stored once, `filed` or not, with the claim it produced and
+its score. The poll runs inside the app's existing process, beside `lifespan`, on
+a thread of its own, and a failed poll is one log line and the next interval.
+
+An inbox claim has `source = "inbox"` and the handle `gmail:<address>`, which is
+not a channel anything can send to: `_deliver` has no branch for it, so a decision
+spends the slice and answers nobody, and a greeting is answered with nothing at
+all. What the reader read is never written into the claimant's agent memory,
+because that memory is rendered on cards a public page can reach.
+
+The desk carries an inbox panel — how many were read, how many were asks, their
+scores and hours, the time of the last look, and the last error — and not one word
+of any message. Mail content renders on `/desk` only when the request presents
+`LAST_SLICE_TOKEN`; with no token set there is nothing to prove against and every
+inbox card stays redacted. `/healthz` reports the reader under `inbox`: whether it
+is wired, its tool, its interval, and its last poll.
 
 ## Not every message is an ask
 

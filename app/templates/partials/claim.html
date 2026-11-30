@@ -49,10 +49,14 @@
   </p>
   {% endif %}
 
+  {% if c.redacted %}
+  <p class="delivery mono tiny delivery-held">Read-only mail: choosing here spends the slice, and nothing is sent back to the sender.</p>
+  {% endif %}
+
   <form method="post" action="/desk/decide/{{ c.id }}" class="decide">
     <textarea name="reply" class="reply" rows="3" spellcheck="false">{{ c.draft_reply }}</textarea>
     <div class="btnrow">
-      <button class="btn btn-primary" name="action" value="send">Send it</button>
+      {% if not c.redacted %}<button class="btn btn-primary" name="action" value="send">Send it</button>{% endif %}
       <button class="btn" name="action" value="grant">Grant, no reply</button>
       <button class="btn btn-quiet" name="action" value="refuse">Refuse</button>
       <span class="mono tiny dim">{{ '%.1f'|format(c.hours) }}h if you say yes</span>

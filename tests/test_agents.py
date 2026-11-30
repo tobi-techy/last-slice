@@ -215,7 +215,7 @@ def test_the_live_database_gains_agents_without_losing_a_row(monkeypatch, tmp_pa
 
     migrated = db.connect()
     try:
-        assert migrated.execute("PRAGMA user_version").fetchone()[0] == 6
+        assert migrated.execute("PRAGMA user_version").fetchone()[0] == len(db.MIGRATIONS)
         tables = {
             row["name"]
             for row in migrated.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -231,7 +231,7 @@ def test_the_live_database_gains_agents_without_losing_a_row(monkeypatch, tmp_pa
 
     again = db.connect()
     try:
-        assert again.execute("PRAGMA user_version").fetchone()[0] == 6
+        assert again.execute("PRAGMA user_version").fetchone()[0] == len(db.MIGRATIONS)
         assert again.execute("SELECT COUNT(*) FROM claimants").fetchone()[0] == 1
         assert again.execute("SELECT COUNT(*) FROM claimant_agents").fetchone()[0] == 1
     finally:
