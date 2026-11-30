@@ -281,3 +281,32 @@ def test_state_survives_a_new_process(client, conn):
     finally:
         reopened.close()
     assert json.dumps(client.get("/healthz").json()["stats"]) != "{}"
+
+
+def test_an_inbox_claim_shows_no_sender_and_no_neighbours(client, conn):
+    from app import inbox
+
+    # A claimant with plenty of history, so a neighbour line would have something to say.
+    file_claims(conn)
+    message = {
+        "message_id": "19a7c4f10be2d999",
+        "thread_id": "19a7c4f10be2d999",
+        "name": "Dara Adeyemi",
+        "email": "dara@quiet.example",
+        "subject": "Could you introduce me to a recruiter?",
+        "body": "I am looking for work in the same space and would value an introduction.",
+        "received_at": db.now_iso(),
+    }
+    result = inbox.poll_once(conn, messages=[message])
+    assert result["filed"] == 1
+
+    claim_id = conn.execute("SELECT id FROM claims ORDER BY id DESC LIMIT 1").fetchone()["id"]
+    view = actions.claim_view(conn, actions._get(conn, claim_id))
+    assert view["neighbours"] == []
+    assert view["agent"] is None
+
+    actions.decide(conn, claim_id, "send")
+    for path in ("/desk", "/ledger.json"):
+        body = client.get(path).text.lower()
+        for fragment in ("dara", "quiet.example", "introduce", "looking for work"):
+            assert fragment not in body, f"{path} leaked {fragment!r}"

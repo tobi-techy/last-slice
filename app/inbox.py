@@ -62,6 +62,11 @@ USER_ID_REQUIRED = "1811"
 # Local parts that belong to a machine. A notification or a security notice is
 # mail the owner reads and never answers, so it is counted, remembered, and never
 # turned into a claim: filing it would spend a slice on nobody's ask.
+# A long digest can run past fifty thousand characters, and every one of them
+# would be a token on somebody's bill. Scoring reads the top of a message far
+# better than its tail, so the reader keeps the start and drops the rest.
+MAX_BODY = 4000
+
 AUTOMATED = re.compile(
     r"^(no[-_.]?reply|do[-_.]?not[-_.]?reply|notifications?|mailer-daemon|alerts?)([-+_.].*)?$",
     re.IGNORECASE,
@@ -152,11 +157,17 @@ def _http(
     return response.status_code, body if isinstance(body, dict) else None
 
 
-def slug(refresh: bool = False) -> str:
-    """The Gmail tool to call: discovered once, then remembered for the life of the process."""
+def slug(*, discover: bool = True, refresh: bool = False) -> str:
+    """The Gmail tool to call: discovered once, then remembered for the life of the process.
+
+    ``discover=False`` reads what is already known and never touches the wire, so a
+    status page cannot turn one request from a monitor into an outbound call.
+    """
     global _slug
     if _slug and not refresh:
         return _slug
+    if not discover:
+        return DEFAULT_TOOL
     _slug = _discover() or DEFAULT_TOOL
     return _slug
 
@@ -197,14 +208,22 @@ def fetch(*, limit: int = MAX_PER_POLL, search: str | None = None) -> tuple[list
     if not wired():
         return [], "not wired"
     status, answer = _http("POST", f"{base_url()}/tools/execute/{slug()}", _body(limit, search))
-    if status == 0 or answer is None:
+    if status == 0:
         return [], "the gateway did not answer"
     if status >= 400:
         return [], failure(status, answer)
+    if answer is None:
+        return [], "the gateway answered with a body this reader cannot read"
     if answer.get("successful") is False:
         return [], short_error(answer.get("error") or answer)
+    payload = _payload(answer)
+    if not _said_messages(payload):
+        # A successful call that carries no list of messages is not an empty inbox:
+        # it is an envelope this reader does not know, and saying "nothing new" about
+        # it would hide every message the owner has.
+        return [], "the gateway answered with a shape this reader does not know"
     records = []
-    for raw in _listed(_payload(answer)):
+    for raw in _listed(payload):
         record = normalise(raw)
         if record is not None:
             records.append(record)
@@ -221,6 +240,13 @@ def _payload(answer: dict[str, Any]) -> Any:
                 return inner
             return value
     return answer
+
+
+def _said_messages(payload: Any) -> bool:
+    """Whether an answered envelope ever names a place messages live. An empty one counts."""
+    if not isinstance(payload, dict):
+        return False
+    return any(isinstance(payload.get(key), list) for key in ("messages", "data", "items"))
 
 
 def _listed(payload: Any) -> list[dict[str, Any]]:
@@ -250,7 +276,11 @@ def failure(status: int, answer: dict[str, Any] | None) -> str:
     own words pass through here — never a word of anybody's mail.
     """
     code = str(answer.get("code") or "").strip() if isinstance(answer, dict) else ""
-    said = short_error(answer).split(" Please ")[0][:110]
+    said = (
+        short_error(answer).split(" Please ")[0][:110]
+        if isinstance(answer, dict)
+        else "it sent no error this reader could read"
+    )
     where = f"{status}, code {code}" if code else str(status)
     line = f"the gateway refused ({where}): {said}"
     if code == USER_ID_REQUIRED:
@@ -278,6 +308,8 @@ def normalise(raw: dict[str, Any]) -> dict[str, Any] | None:
         or raw.get("snippet")
         or ""
     ).strip()
+    if len(body) > MAX_BODY:
+        body = body[:MAX_BODY].rstrip()
     if not (body or subject):
         return None
     return {
@@ -439,7 +471,7 @@ def status(conn) -> dict[str, Any]:
     return {
         "reader": "composio",
         "wired": wired(),
-        "tool": slug() if wired() else "",
+        "tool": slug(discover=False) if wired() else "",
         "poll_seconds": poll_seconds(),
         "last_poll": db.get_setting(conn, "inbox_last_poll"),
         "last_filed": db.setting_int(conn, "inbox_last_filed"),

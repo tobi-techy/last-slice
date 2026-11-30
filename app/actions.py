@@ -810,9 +810,18 @@ def chats(conn: sqlite3.Connection, limit: int = 6) -> list[dict[str, Any]]:
 def claim_view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
     factors = json.loads(row["factors"] or "{}")
     rate, granted, decisions = claimants.take_rate(conn, row["claimant_id"])
-    neighbours = vectors.neighbours(
-        conn, f"{row['category']} {row['ask_summary']} {row['raw_text']}", exclude_claimant=row["claimant_id"]
-    )
+    from_inbox = row["source"] == "inbox"
+    if from_inbox:
+        # A card for mail the reader pulled shows that mail and nothing else. The
+        # neighbour line would name other people's history beside it, and the agent
+        # card would render a memory this claimant earned through another door, so
+        # both stay empty: an inbox ask has no history worth showing, and no identity
+        # worth showing it for.
+        neighbours: list[dict[str, Any]] = []
+    else:
+        neighbours = vectors.neighbours(
+            conn, f"{row['category']} {row['ask_summary']} {row['raw_text']}", exclude_claimant=row["claimant_id"]
+        )
     return {
         "id": row["id"],
         "claimant_id": row["claimant_id"],
@@ -852,7 +861,7 @@ def claim_view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
             "claims_denied": row["claims_denied"],
         },
         "neighbours": neighbours,
-        "agent": agents.card(conn, row["claimant_id"]),
+        "agent": None if from_inbox else agents.card(conn, row["claimant_id"]),
         "thread": thread(conn, row["id"]),
         "mail_message_id": row["mail_message_id"],
         "thread_ref": row["thread_ref"],

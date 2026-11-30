@@ -177,10 +177,12 @@ changes even when their relationship does.
 
 Verified on this machine, with the command in the repository history:
 
-- `pytest -q` passes — 241 tests over schema, scoring, identity, intake, voice,
+- `pytest -q` passes — 248 tests over schema, scoring, identity, intake, voice,
   ledger anonymity, the desk's decisions, the iMessage and email doors, the
   read-only inbox, the chat/ask classifier, and the connector, memory, and model
-  layers against mocked transports.
+  layers against mocked transports. `tests/test_deploy.py` reads `deploy/sprite.sh`
+  and fails if any variable the reader reads is missing from its forwarding
+  allowlist, because that allowlist is the only source of the Sprite's `.env`.
 - `./scripts/seed.py` and `BASE_URL=… ./scripts/demo.sh` run clean end to end
   against a live uvicorn on the same code.
 - `./deploy/sprite.sh --dry-run` prints the exact commands, and the deploy path
@@ -189,13 +191,19 @@ Verified on this machine, with the command in the repository history:
 - The app boots from a fresh `data/` with no keys at all.
 
 Not verified here: a real deploy to a Sprite (that needs a `SPRITES_TOKEN`, and
-its health poll is the only honest proof), live calls to the model gateway and
+its health poll is the only honest proof), and live calls to the model gateway and
 Pinecone (no keys in this environment; their request shapes are pinned by tests,
-and the fallback path is the one exercised end to end), and a poll against a live
-Composio account. The reader's request and response shapes are pinned by recorded
-envelopes — including one in the real service's own field names — and by the
-gateway's refusal for a missing `user_id`, which is the one failure that has been
-observed live. The first real poll is still the first real poll.
+and the fallback path is the one exercised end to end).
+
+The inbox reader, though, has now been run against the real account once, with this
+code, from a machine that holds the real credentials: ten messages read, three filed
+as asks, seven recorded and dropped, and a replay of the same ten skipped all ten. So
+the field names, the unwrapping, the dedupe, and the machine-sender rule are pinned
+by a live call and not only by fixtures. Two honest caveats: those three filed claims
+were scored by the heuristic, because the model key on that machine is out of credit —
+none of those scores is model output — and the size of the real bodies (one ran to
+53k characters) is why the reader now keeps only `MAX_BODY` (4000) characters of a
+message before anything downstream reads it.
 
 OpenRouter is wired but not the live path for this entry: that account returns
 `402 insufficient credits`, so every reply it would have rewritten comes from the
@@ -303,12 +311,21 @@ deploy's business. The tool slug is discovered once from
 so a discovery failure costs nothing. `INBOX_QUERY` overrides the search,
 `INBOX_POLL_SECONDS` sets the interval (300 by default, `0` switches the loop off
 while leaving the panel wired), and `INBOX_OWN_ADDRESSES` lists any other address
-that is us. Our own mail and anything labelled `SENT` or `DRAFT` is skipped.
+that is us. Our own mail and anything labelled `SENT` or `DRAFT` is skipped. All six
+of those variables are in `deploy/sprite.sh`'s forwarding allowlist, and a test keeps
+them there: that list is the only thing that fills the Sprite's environment.
 
 Mail from a machine — `no-reply`, `notifications@`, `mailer-daemon`, security
 alerts — is counted and remembered but never filed: a notification is something the
 owner reads and does not answer, so turning it into a claim would spend a slice on
 nobody's ask.
+
+Someone who appears only because their mail was read is never anybody's closest
+memory. The neighbour line on a card names other people, and the agent line renders a
+memory built by a door that could answer, so both are empty for an inbox claim, and a
+claimant who exists only through the reader is skipped when other cards ask for their
+nearest neighbours. A test made that concrete: before this rule, a sender the reader
+had pulled showed up on another claimant's card as the closest memory, at 0.08.
 
 Messages are remembered by Gmail's own message id in `inbox_messages`, so a
 restart, a second poll, or a second process can never file the same ask twice.

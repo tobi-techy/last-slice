@@ -223,7 +223,63 @@ def test_a_gateway_answer_that_is_not_json_is_a_line_too(monkeypatch, seam, conn
     wire(monkeypatch)
     seam.replies = [ok(None), (200, None)]
 
-    assert inbox.poll_once(conn)["error"] == "the gateway did not answer"
+    assert inbox.poll_once(conn)["error"] == "the gateway answered with a body this reader cannot read"
+
+
+def test_a_refusal_whose_body_is_not_json_still_names_its_status(monkeypatch, seam, conn):
+    wire(monkeypatch)
+    seam.replies = [ok(None), (503, None)]
+
+    result = inbox.poll_once(conn)
+
+    assert result["error"] == "the gateway refused (503): it sent no error this reader could read"
+    assert inbox.panel(conn)["last_error"] == result["error"]
+
+
+def test_a_successful_answer_this_reader_cannot_unwrap_is_not_an_empty_inbox(monkeypatch, seam, conn):
+    wire(monkeypatch)
+    seam.replies = [ok(None), ok({"successful": True, "data": {"harness": []}})]
+
+    result = inbox.poll_once(conn)
+
+    assert result["read"] == 0
+    assert result["error"] == "the gateway answered with a shape this reader does not know"
+
+
+def test_an_inbox_that_is_genuinely_empty_is_not_an_error(monkeypatch, seam, conn):
+    wire(monkeypatch)
+    seam.replies = [ok(None), ok({"successful": True, "data": {"messages": []}})]
+
+    assert inbox.poll_once(conn) == {"read": 0, "filed": 0, "ignored": 0, "skipped": 0, "error": ""}
+
+
+def test_status_reads_the_tool_without_discovering_it(monkeypatch, seam, conn):
+    wire(monkeypatch)
+
+    assert inbox.status(conn)["tool"] == inbox.DEFAULT_TOOL
+    assert seam.calls == []
+
+
+def test_a_long_message_is_cut_before_it_reaches_the_scorer(conn):
+    long_body = "Monday standup notes. " * 3000
+    assert len(long_body) > inbox.MAX_BODY
+
+    messages = [
+        {
+            "messageId": "19a7c4f10be2d999",
+            "threadId": "19a7c4f10be2d999",
+            "sender": "Kola Martins <kola@recruitco.io>",
+            "subject": "A role",
+            "messageText": long_body,
+            "messageTimestamp": "2026-11-29T09:00:00Z",
+            "labelIds": ["INBOX"],
+        }
+    ]
+
+    record = inbox.normalise(messages[0])
+
+    assert len(record["body"]) == inbox.MAX_BODY
+    assert record["body"].startswith("Monday standup notes.")
 
 
 # ---------------------------------------------------------------- one pass
