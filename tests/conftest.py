@@ -47,6 +47,7 @@ def isolated_state(monkeypatch, tmp_path):
         "LAST_SLICE_PUBLIC_URL",
         "COMPOSIO_BASE_URL",
         "COMPOSIO_CONNECTED_ACCOUNT_ID",
+        "COMPOSIO_USER_ID",
         "INBOX_QUERY",
         "INBOX_POLL_SECONDS",
         "INBOX_OWN_ADDRESSES",

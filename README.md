@@ -177,7 +177,7 @@ changes even when their relationship does.
 
 Verified on this machine, with the command in the repository history:
 
-- `pytest -q` passes — 236 tests over schema, scoring, identity, intake, voice,
+- `pytest -q` passes — 241 tests over schema, scoring, identity, intake, voice,
   ledger anonymity, the desk's decisions, the iMessage and email doors, the
   read-only inbox, the chat/ask classifier, and the connector, memory, and model
   layers against mocked transports.
@@ -189,10 +189,13 @@ Verified on this machine, with the command in the repository history:
 - The app boots from a fresh `data/` with no keys at all.
 
 Not verified here: a real deploy to a Sprite (that needs a `SPRITES_TOKEN`, and
-its health poll is the only honest proof), and live calls to the model gateway
-and Pinecone (no keys in this environment; their request shapes are pinned by
-tests, and the fallback path is the one exercised end to end). Both are one
-command away and neither blocks the demo.
+its health poll is the only honest proof), live calls to the model gateway and
+Pinecone (no keys in this environment; their request shapes are pinned by tests,
+and the fallback path is the one exercised end to end), and a poll against a live
+Composio account. The reader's request and response shapes are pinned by recorded
+envelopes — including one in the real service's own field names — and by the
+gateway's refusal for a missing `user_id`, which is the one failure that has been
+observed live. The first real poll is still the first real poll.
 
 OpenRouter is wired but not the live path for this entry: that account returns
 `402 insufficient credits`, so every reply it would have rewritten comes from the
@@ -276,9 +279,23 @@ Two variables wire it, both from the deploy:
     COMPOSIO_BASE_URL                 the gateway base, used exactly as given
     COMPOSIO_CONNECTED_ACCOUNT_ID     the connected account holding the Gmail grant
 
+Composio names a mailbox by the pair (connected account, **user**), not by the
+account alone: an execute call without a `user_id` is refused with `code 1811`.
+So a third variable, `COMPOSIO_USER_ID`, rides in the body whenever it is set. It
+is deliberately not part of what "wired" means — a missing user id is a failure the
+panel reports, not a reader that quietly pretends to be switched off — and the
+failure it produces names the variable:
+
     POST {COMPOSIO_BASE_URL}/tools/execute/GMAIL_FETCH_EMAILS
     {"connected_account_id": "…",
+     "user_id": "…",
      "arguments": {"max_results": 20, "query": "in:inbox newer_than:7d", "verbose": true}}
+
+A refused call is reported with the gateway's status, its numeric code, and its own
+one-line reason ("the gateway refused (400, code 1811): User ID is required with
+connected account… Set COMPOSIO_USER_ID beside the connected account."), in the log
+and on the panel, because a bare "it did not answer" sends the next person reading
+it to the wrong place.
 
 The base is joined, not rebuilt: whether it already ends in a version suffix is the
 deploy's business. The tool slug is discovered once from
@@ -287,6 +304,11 @@ so a discovery failure costs nothing. `INBOX_QUERY` overrides the search,
 `INBOX_POLL_SECONDS` sets the interval (300 by default, `0` switches the loop off
 while leaving the panel wired), and `INBOX_OWN_ADDRESSES` lists any other address
 that is us. Our own mail and anything labelled `SENT` or `DRAFT` is skipped.
+
+Mail from a machine — `no-reply`, `notifications@`, `mailer-daemon`, security
+alerts — is counted and remembered but never filed: a notification is something the
+owner reads and does not answer, so turning it into a claim would spend a slice on
+nobody's ask.
 
 Messages are remembered by Gmail's own message id in `inbox_messages`, so a
 restart, a second poll, or a second process can never file the same ask twice.

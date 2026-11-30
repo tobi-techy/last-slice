@@ -1,0 +1,50 @@
+{
+  "successful": true,
+  "error": null,
+  "data": {
+    "messages": [
+      {
+        "messageId": "19a7c4f10be2d881",
+        "threadId": "19a7c4f10be2d881",
+        "sender": "GitHub <notifications@github.com>",
+        "to": "tobi@example.com",
+        "subject": "[tobi-techy/last-slice] Run failed: tests - main (5aab893)",
+        "messageText": "Repository: tobi-techy/last-slice\nWorkflow: tests\nBranch: main\nCommit: 5aab893\n\nRun failed. View the run on GitHub for the failing step.\n\n-- \nReply to this email directly or view it on GitHub. You are receiving this because you are subscribed to this thread.",
+        "messageTimestamp": "2026-11-29T18:04:11Z",
+        "labelIds": ["INBOX", "UNREAD"],
+        "preview": {
+          "subject": "[tobi-techy/last-slice] Run failed: tests - main (5aab893)",
+          "body": "Repository: tobi-techy/last-slice Workflow: tests Branch: main"
+        }
+      },
+      {
+        "messageId": "19a7c1b0a44c9f02",
+        "threadId": "19a7c1b0a44c9f02",
+        "sender": "Google <no-reply@accounts.google.com>",
+        "to": "tobi@example.com",
+        "subject": "Security alert",
+        "messageText": "A new sign-in on Linux was detected for your Google Account. If this was you, no action is needed. If not, review your recent activity and change your password.",
+        "messageTimestamp": "2026-11-29T16:41:55Z",
+        "labelIds": ["INBOX"],
+        "preview": {
+          "subject": "Security alert",
+          "body": "A new sign-in on Linux was detected for your Google Account."
+        }
+      },
+      {
+        "messageId": "19a7b8de5510a733",
+        "threadId": "19a7b1120044c1dd",
+        "sender": "Kola Martins <kola@example.com>",
+        "to": "tobi@example.com",
+        "subject": "Pricing page copy",
+        "messageText": "Could you look over the pricing page copy before Thursday? I want to ship it with the launch and I would rather you caught the wrong numbers than a customer did.",
+        "messageTimestamp": "2026-11-29T15:12:04Z",
+        "labelIds": ["INBOX", "IMPORTANT"],
+        "preview": {
+          "subject": "Pricing page copy",
+          "body": "Could you look over the pricing page copy before Thursday?"
+        }
+      }
+    ]
+  }
+}

@@ -10,6 +10,12 @@ Two environment variables wire it, and both come from the deploy:
     COMPOSIO_BASE_URL               e.g. https://api.sprites.dev/v1/gateway/composio/<conn>/api/v3
     COMPOSIO_CONNECTED_ACCOUNT_ID   the connected account that holds the Gmail grant
 
+Composio identifies a mailbox by the pair (connected account, user), not by the
+account alone: the execute body carries ``COMPOSIO_USER_ID`` whenever it is set,
+and a call the gateway refuses for want of it says so in a line that names the
+variable. It is deliberately not part of ``wired``: a missing user id is a failure
+the panel reports, not a reader that pretends to be switched off.
+
 The base is used exactly as given. Whether it carries the API version suffix is
 the deploy's business, so paths are joined under it instead of being assembled
 from a constant like ``/api/v3`` that might already be there.
@@ -30,6 +36,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 from typing import Any
 
 import httpx
@@ -48,6 +55,18 @@ TIMEOUT = httpx.Timeout(30.0, connect=5.0)
 REDACTED_ASK = "A message read from the inbox. Its words stay in the process; this page is public."
 REDACTED_REASON = "Mail is scored like any other ask, and nothing it said is repeated on this page."
 
+# Composio's own code for "a connected account needs a user id beside it". The
+# gateway refuses the call rather than guessing, and the reader names the cure.
+USER_ID_REQUIRED = "1811"
+
+# Local parts that belong to a machine. A notification or a security notice is
+# mail the owner reads and never answers, so it is counted, remembered, and never
+# turned into a claim: filing it would spend a slice on nobody's ask.
+AUTOMATED = re.compile(
+    r"^(no[-_.]?reply|do[-_.]?not[-_.]?reply|notifications?|mailer-daemon|alerts?)([-+_.].*)?$",
+    re.IGNORECASE,
+)
+
 _slug: str | None = None
 
 
@@ -57,6 +76,11 @@ def base_url() -> str:
 
 def connected_account() -> str:
     return os.environ.get("COMPOSIO_CONNECTED_ACCOUNT_ID", "").strip()
+
+
+def user_id() -> str:
+    """The identity inside the connected account whose mailbox this is."""
+    return os.environ.get("COMPOSIO_USER_ID", "").strip()
 
 
 def query() -> str:
@@ -102,25 +126,30 @@ def _http(
     headers: dict[str, str] | None = None,
     *,
     timeout: float | None = None,
-) -> dict[str, Any] | None:
-    """One request to the gateway. The single seam, so tests never touch the wire."""
+) -> tuple[int, dict[str, Any] | None]:
+    """One request to the gateway, as (status, body). The single seam, so tests never touch the wire.
+
+    A refusal carries the provider's own error code inside that body, and a reader
+    that threw it away could only report a number — which is how the last failed
+    poll sent somebody looking in the wrong place. Status 0 means the call never
+    landed at all.
+    """
     try:
         with httpx.Client(timeout=timeout or TIMEOUT) as client:
             response = client.request(method.upper(), url, json=payload, headers=headers or {})
     except httpx.HTTPError as exc:
         log.warning("composio %s failed: %s", method.upper(), type(exc).__name__)
-        return None
+        return 0, None
+    body: Any = {}
+    if response.content:
+        try:
+            body = response.json()
+        except ValueError:
+            log.warning("composio returned a body that is not JSON")
+            body = None
     if response.status_code >= 400:
-        log.warning("composio returned %s", response.status_code)
-        return None
-    if not response.content:
-        return {}
-    try:
-        decoded = response.json()
-    except ValueError:
-        log.warning("composio returned a body that is not JSON")
-        return None
-    return decoded if isinstance(decoded, dict) else None
+        log.warning("composio refused %s: %s", response.status_code, short_error(body))
+    return response.status_code, body if isinstance(body, dict) else None
 
 
 def slug(refresh: bool = False) -> str:
@@ -134,8 +163,8 @@ def slug(refresh: bool = False) -> str:
 
 def _discover() -> str:
     """Ask the gateway which Gmail tool it has. A failure falls back, it never blocks a poll."""
-    listing = _http("GET", f"{base_url()}/tools?tool_slugs={DEFAULT_TOOL}")
-    if not listing:
+    status, listing = _http("GET", f"{base_url()}/tools?tool_slugs={DEFAULT_TOOL}")
+    if status >= 400 or not listing:
         return ""
     items = listing.get("items") or listing.get("data") or []
     if isinstance(items, dict):
@@ -148,26 +177,32 @@ def _discover() -> str:
     return ""
 
 
+def _body(limit: int, search: str | None) -> dict[str, Any]:
+    """The execute call's own arguments. Account and user together name the mailbox."""
+    body: dict[str, Any] = {
+        "connected_account_id": connected_account(),
+        "arguments": {
+            "max_results": int(limit),
+            "query": search or query(),
+            "verbose": True,
+        },
+    }
+    if user_id():
+        body["user_id"] = user_id()
+    return body
+
+
 def fetch(*, limit: int = MAX_PER_POLL, search: str | None = None) -> tuple[list[dict[str, Any]], str]:
     """The newest mail in the inbox, normalised. Returns (messages, error) and never raises."""
     if not wired():
         return [], "not wired"
-    answer = _http(
-        "POST",
-        f"{base_url()}/tools/execute/{slug()}",
-        {
-            "connected_account_id": connected_account(),
-            "arguments": {
-                "max_results": int(limit),
-                "query": search or query(),
-                "verbose": True,
-            },
-        },
-    )
-    if answer is None:
+    status, answer = _http("POST", f"{base_url()}/tools/execute/{slug()}", _body(limit, search))
+    if status == 0 or answer is None:
         return [], "the gateway did not answer"
+    if status >= 400:
+        return [], failure(status, answer)
     if answer.get("successful") is False:
-        return [], short_error(answer.get("error"))
+        return [], short_error(answer.get("error") or answer)
     records = []
     for raw in _listed(_payload(answer)):
         record = normalise(raw)
@@ -206,6 +241,23 @@ def short_error(value: Any) -> str:
     return (text[:160] or "the gateway reported a failure")
 
 
+def failure(status: int, answer: dict[str, Any] | None) -> str:
+    """One legible line for a call the gateway refused: its status, its code, its words.
+
+    A bare status is what sends a reader looking in the wrong place, so the
+    provider's numeric code and its one-line message are both kept and the one
+    refusal with a known cure names the variable that cures it. Only the gateway's
+    own words pass through here — never a word of anybody's mail.
+    """
+    code = str(answer.get("code") or "").strip() if isinstance(answer, dict) else ""
+    said = short_error(answer).split(" Please ")[0][:110]
+    where = f"{status}, code {code}" if code else str(status)
+    line = f"the gateway refused ({where}): {said}"
+    if code == USER_ID_REQUIRED:
+        line += " Set COMPOSIO_USER_ID beside the connected account."
+    return line
+
+
 def normalise(raw: dict[str, Any]) -> dict[str, Any] | None:
     """One Gmail message as this process wants it. None when it is not someone writing to us."""
     message_id = str(raw.get("messageId") or raw.get("id") or raw.get("message_id") or "").strip()
@@ -235,6 +287,7 @@ def normalise(raw: dict[str, Any]) -> dict[str, Any] | None:
         "email": email,
         "subject": subject,
         "body": body,
+        "automated": bool(email and AUTOMATED.match(email.split("@")[0])),
         "received_at": _stamp(raw.get("messageTimestamp") or raw.get("date") or raw.get("internalDate")),
     }
 
@@ -267,10 +320,20 @@ def poll_once(
     error = ""
     if messages is None:
         messages, error = fetch(limit=limit, search=search)
+        if error and error != "not wired":
+            log.warning("inbox read: %s", error)
     read = filed = ignored = skipped = 0
     for message in messages:
         if seen(conn, message["message_id"]):
             skipped += 1
+            continue
+        if message.get("automated"):
+            # A machine wrote it. It is counted and remembered so the same id is
+            # never read twice, and it never becomes a claim: nobody is asking the
+            # owner for anything they could answer.
+            record(conn, message, filed=False, claim_id=None, score=0.0)
+            read += 1
+            ignored += 1
             continue
         claim = intake.from_inbox(message)
         if claim is None:
@@ -290,7 +353,7 @@ def poll_once(
     return {"read": read, "filed": filed, "ignored": ignored, "skipped": skipped, "error": error}
 
 
-def record(conn, message: dict[str, Any], *, filed: bool, claim_id: int, score: float) -> None:
+def record(conn, message: dict[str, Any], *, filed: bool, claim_id: int | None, score: float) -> None:
     conn.execute(
         "INSERT OR REPLACE INTO inbox_messages(message_id, thread_id, sender, subject, filed, claim_id, "
         "score, received_at, read_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",

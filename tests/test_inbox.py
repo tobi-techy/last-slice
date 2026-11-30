@@ -29,11 +29,20 @@ MAIL_WORDS = (
     "Bisi Adeleke",
     "Count me out of the panel",
     "speaking at the summit",
+    "Kola Martins",
+    "Pricing page copy",
+    "Run failed: tests",
+    "Security alert",
+    "A new sign-in on Linux",
 )
 
 
 class Seam:
-    """Stands in for inbox._http and remembers exactly what was asked."""
+    """Stands in for inbox._http and remembers exactly what was asked.
+
+    Replies are (status, body), the same shape the real seam returns, so a test
+    can stand in for a refusal with a code in it and not only for silence.
+    """
 
     def __init__(self, *replies):
         self.calls: list[dict] = []
@@ -43,7 +52,11 @@ class Seam:
         self.calls.append(
             {"method": method, "url": url, "payload": payload, "headers": headers or {}, "timeout": timeout}
         )
-        return self.replies.pop(0) if self.replies else None
+        return self.replies.pop(0) if self.replies else (0, None)
+
+
+def ok(body) -> tuple[int, dict]:
+    return 200, body
 
 
 @pytest.fixture()
@@ -53,9 +66,11 @@ def seam(monkeypatch):
     return stub
 
 
-def wire(monkeypatch, base: str = "https://gateway.test/composio/conn_1/api/v3") -> None:
+def wire(monkeypatch, base: str = "https://gateway.test/composio/conn_1/api/v3", user: str = "") -> None:
     monkeypatch.setenv("COMPOSIO_BASE_URL", base)
     monkeypatch.setenv("COMPOSIO_CONNECTED_ACCOUNT_ID", "ca_gmail_1")
+    if user:
+        monkeypatch.setenv("COMPOSIO_USER_ID", user)
     inbox.reset()
 
 
@@ -96,7 +111,7 @@ def test_the_poll_loop_is_off_when_the_interval_is_zero(monkeypatch):
 
 def test_the_reader_calls_the_tool_the_gateway_reports(monkeypatch, seam):
     wire(monkeypatch)
-    seam.replies = [{"items": [{"slug": "GMAIL_FETCH_EMAILS"}]}, recorded("gmail_asks")]
+    seam.replies = [ok({"items": [{"slug": "GMAIL_FETCH_EMAILS"}]}), ok(recorded("gmail_asks"))]
 
     messages, error = inbox.fetch()
 
@@ -113,9 +128,59 @@ def test_the_reader_calls_the_tool_the_gateway_reports(monkeypatch, seam):
     }
 
 
+def test_the_execute_call_carries_the_user_id_the_mailbox_belongs_to(monkeypatch, seam):
+    wire(monkeypatch, user="pg-test-8f21")
+    seam.replies = [ok(None), ok(recorded("gmail_live"))]
+
+    messages, error = inbox.fetch()
+
+    assert error == ""
+    assert len(messages) == 3
+    assert seam.calls[1]["payload"] == {
+        "connected_account_id": "ca_gmail_1",
+        "user_id": "pg-test-8f21",
+        "arguments": {"max_results": inbox.MAX_PER_POLL, "query": inbox.DEFAULT_QUERY, "verbose": True},
+    }
+
+
+def test_a_missing_user_id_is_reported_rather_than_switched_off(monkeypatch):
+    wire(monkeypatch)
+
+    assert inbox.wired() is True
+    assert inbox.user_id() == ""
+    assert "user_id" not in inbox._body(inbox.MAX_PER_POLL, None)
+
+
+def test_a_refused_call_keeps_the_provider_code_and_names_the_missing_variable(monkeypatch, seam, conn):
+    wire(monkeypatch)
+    refusal = {
+        "code": 1811,
+        "slug": "ActionExecute_ConnectedAccountEntityIdRequired",
+        "message": "User ID is required with connected account. Please provide a user ID to identify the connected account.",
+    }
+    seam.replies = [ok(None), (400, refusal)]
+
+    result = inbox.poll_once(conn)
+
+    assert result["read"] == 0
+    assert "400" in result["error"]
+    assert "1811" in result["error"]
+    assert "COMPOSIO_USER_ID" in result["error"]
+    assert "User ID is required" in result["error"]
+    assert inbox.panel(conn)["last_error"] == result["error"]
+    assert inbox.status(conn)["last_error"] == result["error"]
+
+
+def test_a_refusal_without_a_code_still_reports_the_status_and_the_words(monkeypatch, seam, conn):
+    wire(monkeypatch)
+    seam.replies = [ok(None), (429, {"message": "rate limit exceeded"})]
+
+    assert inbox.poll_once(conn)["error"] == "the gateway refused (429): rate limit exceeded"
+
+
 def test_a_failed_discovery_falls_back_to_the_known_slug(monkeypatch, seam):
     wire(monkeypatch)
-    seam.replies = [None, recorded("gmail_quiet")]
+    seam.replies = [ok(None), ok(recorded("gmail_quiet"))]
 
     messages, error = inbox.fetch()
 
@@ -141,7 +206,10 @@ def test_every_envelope_shape_unwraps_to_the_same_messages(wrapped):
 
 def test_a_gateway_failure_is_one_short_line(monkeypatch, seam, conn):
     wire(monkeypatch)
-    seam.replies = [None, {"successful": False, "error": {"message": "connected account expired"}, "data": None}]
+    seam.replies = [
+        ok(None),
+        ok({"successful": False, "error": {"message": "connected account expired"}, "data": None}),
+    ]
 
     result = inbox.poll_once(conn)
 
@@ -153,7 +221,7 @@ def test_a_gateway_failure_is_one_short_line(monkeypatch, seam, conn):
 
 def test_a_gateway_answer_that_is_not_json_is_a_line_too(monkeypatch, seam, conn):
     wire(monkeypatch)
-    seam.replies = [None]
+    seam.replies = [ok(None), (200, None)]
 
     assert inbox.poll_once(conn)["error"] == "the gateway did not answer"
 
@@ -209,12 +277,31 @@ def test_mail_without_a_body_or_an_id_is_dropped():
     assert inbox.normalise({"messageId": "x", "labelIds": ["DRAFT"], "preview": {"body": "hi"}}) is None
 
 
+def test_the_live_shape_files_the_human_and_only_records_the_machines(conn):
+    messages = messages_in("gmail_live")
+    assert [m["automated"] for m in messages] == [True, True, False]
+
+    result = inbox.poll_once(conn, messages=messages)
+
+    assert result == {"read": 3, "filed": 1, "ignored": 2, "skipped": 0, "error": ""}
+    filed = conn.execute("SELECT * FROM claims WHERE source = 'inbox'").fetchall()
+    assert [row["subject"] for row in filed] == ["Pricing page copy"]
+    assert filed[0]["external_ref"] == "gmail:19a7b8de5510a733"
+    machines = conn.execute(
+        "SELECT * FROM inbox_messages WHERE message_id IN ('19a7c4f10be2d881', '19a7c1b0a44c9f02')"
+    ).fetchall()
+    assert [row["filed"] for row in machines] == [0, 0]
+    assert [row["claim_id"] for row in machines] == [None, None]
+    assert inbox.poll_once(conn, messages=messages)["read"] == 0
+
+
 # ---------------------------------------------------------------- what leaves the process
 
 
 def test_no_word_of_the_mail_reaches_a_public_page(conn, client):
     inbox.poll_once(conn, messages=messages_in("gmail_asks"))
     inbox.poll_once(conn, messages=messages_in("gmail_messy"))
+    inbox.poll_once(conn, messages=messages_in("gmail_live"))
 
     for path in ("/", "/ledger.json", "/desk", "/desk?token=guess"):
         body = client.get(path).text
@@ -222,7 +309,7 @@ def test_no_word_of_the_mail_reaches_a_public_page(conn, client):
             assert word not in body, f"{word!r} showed up on {path}"
     ledger = client.get("/ledger.json").json()
     assert ledger["entries"] == []
-    assert ledger["stats"]["held"] == 2
+    assert ledger["stats"]["held"] == 3
 
 
 def test_the_operator_token_is_what_reveals_the_mail(conn, client, monkeypatch):
@@ -332,7 +419,7 @@ def test_a_read_message_never_writes_a_memory_line(conn):
 
 def test_the_reader_never_writes_to_the_mailbox(seam, monkeypatch, conn):
     wire(monkeypatch)
-    seam.replies = [{"items": [{"slug": "GMAIL_FETCH_EMAILS"}]}, recorded("gmail_asks")]
+    seam.replies = [ok({"items": [{"slug": "GMAIL_FETCH_EMAILS"}]}), ok(recorded("gmail_asks"))]
 
     inbox.poll_once(conn)
 
@@ -345,7 +432,7 @@ def test_the_reader_never_writes_to_the_mailbox(seam, monkeypatch, conn):
 def test_the_loop_reads_the_inbox_when_it_starts(monkeypatch, seam):
     wire(monkeypatch)
     monkeypatch.setenv("INBOX_POLL_SECONDS", "0.01")
-    seam.replies = [None, recorded("gmail_asks")]
+    seam.replies = [ok(None), ok(recorded("gmail_asks"))]
 
     async def run():
         task = inbox.start_poller()
