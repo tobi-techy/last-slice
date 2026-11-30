@@ -177,10 +177,12 @@ changes even when their relationship does.
 
 Verified on this machine, with the command in the repository history:
 
-- `pytest -q` passes — 156 tests over schema, scoring, identity, intake, voice,
+- `pytest -q` passes — 248 tests over schema, scoring, identity, intake, voice,
   ledger anonymity, the desk's decisions, the iMessage and email doors, the
-  chat/ask classifier, and the connector, memory, and model layers against mocked
-  transports.
+  read-only inbox, the chat/ask classifier, and the connector, memory, and model
+  layers against mocked transports. `tests/test_deploy.py` reads `deploy/sprite.sh`
+  and fails if any variable the reader reads is missing from its forwarding
+  allowlist, because that allowlist is the only source of the Sprite's `.env`.
 - `./scripts/seed.py` and `BASE_URL=… ./scripts/demo.sh` run clean end to end
   against a live uvicorn on the same code.
 - `./deploy/sprite.sh --dry-run` prints the exact commands, and the deploy path
@@ -189,14 +191,30 @@ Verified on this machine, with the command in the repository history:
 - The app boots from a fresh `data/` with no keys at all.
 
 Not verified here: a real deploy to a Sprite (that needs a `SPRITES_TOKEN`, and
-its health poll is the only honest proof), and live calls to the model gateway
-and Pinecone (no keys in this environment; their request shapes are pinned by
-tests, and the fallback path is the one exercised end to end). Both are one
-command away and neither blocks the demo.
+its health poll is the only honest proof), and live calls to the model gateway and
+Pinecone (no keys in this environment; their request shapes are pinned by tests,
+and the fallback path is the one exercised end to end).
+
+The inbox reader, though, has now been run against the real account once, with this
+code, from a machine that holds the real credentials: ten messages read, three filed
+as asks, seven recorded and dropped, and a replay of the same ten skipped all ten. So
+the field names, the unwrapping, the dedupe, and the machine-sender rule are pinned
+by a live call and not only by fixtures. Two honest caveats: those three filed claims
+were scored by the heuristic, because the model key on that machine is out of credit —
+none of those scores is model output — and the size of the real bodies (one ran to
+53k characters) is why the reader now keeps only `MAX_BODY` (4000) characters of a
+message before anything downstream reads it.
 
 OpenRouter is wired but not the live path for this entry: that account returns
 `402 insufficient credits`, so every reply it would have rewritten comes from the
 template, which is the path the tests cover anyway.
+
+The inbox reader has not been run against a live Composio account: neither
+`COMPOSIO_BASE_URL` nor `COMPOSIO_CONNECTED_ACCOUNT_ID` exists here, so its
+request shapes, unwrapping, dedupe, redaction, and filing are pinned by three
+recorded Gmail responses under `tests/fixtures/inbox/` instead. The one thing
+that cannot be checked that way is whether the deployed gateway accepts the call
+exactly as the fixtures assume.
 
 ## The iMessage door
 
@@ -255,6 +273,78 @@ envelope id makes a replay free.
 
 `INKBOX_MAILBOX` names the address (`slice-ai@inkboxmail.com` by default), and it
 shows up under `email` on `/healthz` beside `wired` and `chat_replies`.
+
+## The read-only inbox
+
+The owner's own mailbox is a door that can only read. `app/inbox.py` makes one
+Gmail list call through the Composio gateway, files what reads like an ask through
+the same intake path every other door uses, and never writes, sends, drafts,
+labels, or archives anything: the mailbox belongs to the person whose slice is
+being spent, so the tool that spends it may look but not touch.
+
+Two variables wire it, both from the deploy:
+
+    COMPOSIO_BASE_URL                 the gateway base, used exactly as given
+    COMPOSIO_CONNECTED_ACCOUNT_ID     the connected account holding the Gmail grant
+
+Composio names a mailbox by the pair (connected account, **user**), not by the
+account alone: an execute call without a `user_id` is refused with `code 1811`.
+So a third variable, `COMPOSIO_USER_ID`, rides in the body whenever it is set. It
+is deliberately not part of what "wired" means — a missing user id is a failure the
+panel reports, not a reader that quietly pretends to be switched off — and the
+failure it produces names the variable:
+
+    POST {COMPOSIO_BASE_URL}/tools/execute/GMAIL_FETCH_EMAILS
+    {"connected_account_id": "…",
+     "user_id": "…",
+     "arguments": {"max_results": 20, "query": "in:inbox newer_than:7d", "verbose": true}}
+
+A refused call is reported with the gateway's status, its numeric code, and its own
+one-line reason ("the gateway refused (400, code 1811): User ID is required with
+connected account… Set COMPOSIO_USER_ID beside the connected account."), in the log
+and on the panel, because a bare "it did not answer" sends the next person reading
+it to the wrong place.
+
+The base is joined, not rebuilt: whether it already ends in a version suffix is the
+deploy's business. The tool slug is discovered once from
+`GET {base}/tools?tool_slugs=GMAIL_FETCH_EMAILS` and falls back to the known slug,
+so a discovery failure costs nothing. `INBOX_QUERY` overrides the search,
+`INBOX_POLL_SECONDS` sets the interval (300 by default, `0` switches the loop off
+while leaving the panel wired), and `INBOX_OWN_ADDRESSES` lists any other address
+that is us. Our own mail and anything labelled `SENT` or `DRAFT` is skipped. All six
+of those variables are in `deploy/sprite.sh`'s forwarding allowlist, and a test keeps
+them there: that list is the only thing that fills the Sprite's environment.
+
+Mail from a machine — `no-reply`, `notifications@`, `mailer-daemon`, security
+alerts — is counted and remembered but never filed: a notification is something the
+owner reads and does not answer, so turning it into a claim would spend a slice on
+nobody's ask.
+
+Someone who appears only because their mail was read is never anybody's closest
+memory. The neighbour line on a card names other people, and the agent line renders a
+memory built by a door that could answer, so both are empty for an inbox claim, and a
+claimant who exists only through the reader is skipped when other cards ask for their
+nearest neighbours. A test made that concrete: before this rule, a sender the reader
+had pulled showed up on another claimant's card as the closest memory, at 0.08.
+
+Messages are remembered by Gmail's own message id in `inbox_messages`, so a
+restart, a second poll, or a second process can never file the same ask twice.
+Every message read is stored once, `filed` or not, with the claim it produced and
+its score. The poll runs inside the app's existing process, beside `lifespan`, on
+a thread of its own, and a failed poll is one log line and the next interval.
+
+An inbox claim has `source = "inbox"` and the handle `gmail:<address>`, which is
+not a channel anything can send to: `_deliver` has no branch for it, so a decision
+spends the slice and answers nobody, and a greeting is answered with nothing at
+all. What the reader read is never written into the claimant's agent memory,
+because that memory is rendered on cards a public page can reach.
+
+The desk carries an inbox panel — how many were read, how many were asks, their
+scores and hours, the time of the last look, and the last error — and not one word
+of any message. Mail content renders on `/desk` only when the request presents
+`LAST_SLICE_TOKEN`; with no token set there is nothing to prove against and every
+inbox card stays redacted. `/healthz` reports the reader under `inbox`: whether it
+is wired, its tool, its interval, and its last poll.
 
 ## Not every message is an ask
 

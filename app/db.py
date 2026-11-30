@@ -141,7 +141,27 @@ CREATE TABLE IF NOT EXISTS claimant_agents (
 );
 """
 
-MIGRATIONS: list[str] = [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6]
+# One row per message the read-only inbox reader has looked at, keyed by Gmail's
+# own message id so a restart, a re-poll, or a second process can never file the
+# same message twice. `filed` says whether it became an ask; the text itself
+# stays in `claims`, behind the desk's token, and never reaches a public page.
+SCHEMA_V7 = """
+CREATE TABLE IF NOT EXISTS inbox_messages (
+    message_id      TEXT PRIMARY KEY,
+    thread_id       TEXT    NOT NULL DEFAULT '',
+    sender          TEXT    NOT NULL DEFAULT '',
+    subject         TEXT    NOT NULL DEFAULT '',
+    filed           INTEGER NOT NULL DEFAULT 0,
+    claim_id        INTEGER,
+    score           REAL    NOT NULL DEFAULT 0,
+    received_at     TEXT    NOT NULL DEFAULT '',
+    read_at         TEXT    NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_inbox_read ON inbox_messages(read_at);
+"""
+
+MIGRATIONS: list[str] = [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7]
 
 
 def data_dir() -> pathlib.Path:

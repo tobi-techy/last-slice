@@ -1,0 +1,49 @@
+{
+  "data": {
+    "messages": [
+      {
+        "messageId": "18f3a77b21c4d110",
+        "threadId": "18f3a77b21c4d0aa",
+        "subject": "Re: speaking at the summit",
+        "sender": "Bisi Adeleke <bisi@example.com>",
+        "to": "slice-ai@inkboxmail.com",
+        "messageTimestamp": "2026-11-30T06:15:52Z",
+        "labelIds": ["INBOX", "UNREAD"],
+        "preview": {
+          "subject": "Re: speaking at the summit",
+          "body": "Count me out of the panel on Thursday, please.\n\nOn Wed, 25 Nov 2026 at 18:02, Tobi Omotade <slice-ai@inkboxmail.com> wrote:\n> Would you join the panel on Thursday evening? It is forty minutes and no prep.\n> The other two speakers are already confirmed."
+        }
+      },
+      {
+        "messageId": "18f3a77b21c4d111",
+        "threadId": "18f3a77b21c4d111",
+        "subject": "Re: Call before Friday about the deck",
+        "sender": "slice-ai@inkboxmail.com",
+        "to": "tunde.bakare@example.com",
+        "messageTimestamp": "2026-11-30T05:02:31Z",
+        "labelIds": ["INBOX"],
+        "preview": {
+          "subject": "Re: Call before Friday about the deck",
+          "body": "Held for Tobi: could you spare 40 minutes for a call before Friday? Nothing has gone back to the sender."
+        }
+      },
+      {
+        "messageId": "18f3a77b21c4d112",
+        "threadId": "18f3a77b21c4d112",
+        "subject": "Notes from the Thursday standup",
+        "sender": "Tobi Omotade <slice-ai@inkboxmail.com>",
+        "to": "team@example.com",
+        "messageTimestamp": "2026-11-30T04:44:09Z",
+        "labelIds": ["SENT"],
+        "preview": {
+          "subject": "Notes from the Thursday standup",
+          "body": "Could you all send your updates by Monday, please? I will compile them."
+        }
+      }
+    ],
+    "nextPageToken": "",
+    "resultSizeEstimate": 3
+  },
+  "error": null,
+  "successful": true
+}

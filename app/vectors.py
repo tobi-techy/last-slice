@@ -77,11 +77,27 @@ def claimant_corpus(conn: sqlite3.Connection, claimant_id: int, limit: int = 6) 
     claimant = conn.execute("SELECT notes FROM claimants WHERE id = ?", (claimant_id,)).fetchone()
     parts = [claimant["notes"] if claimant else ""]
     for row in conn.execute(
-        "SELECT category, ask_summary FROM claims WHERE claimant_id = ? ORDER BY id DESC LIMIT ?",
+        "SELECT category, ask_summary FROM claims WHERE claimant_id = ? AND source != 'inbox' "
+        "ORDER BY id DESC LIMIT ?",
         (claimant_id, limit),
     ):
         parts.append(f"{row['category']} {row['ask_summary']}")
     return " ".join(part for part in parts if part)
+
+
+def mail_only(conn: sqlite3.Connection) -> set[int]:
+    """Claimants who exist only because the reader pulled their mail.
+
+    They never asked to be remembered, and everything that would describe them came
+    out of the owner's own mailbox, so they are never anyone's closest memory.
+    """
+    return {
+        int(row["claimant_id"])
+        for row in conn.execute(
+            "SELECT claimant_id FROM claims GROUP BY claimant_id "
+            "HAVING SUM(CASE WHEN source != 'inbox' THEN 1 ELSE 0 END) = 0"
+        )
+    }
 
 
 def neighbours(
@@ -96,7 +112,10 @@ def neighbours(
     if not any(target):
         return []
     scored: list[dict[str, Any]] = []
+    hidden = mail_only(conn)
     for row in conn.execute("SELECT id, display_name, relationship, notes FROM claimants"):
+        if row["id"] in hidden:
+            continue
         if exclude_claimant is not None and row["id"] == exclude_claimant:
             continue
         corpus = claimant_corpus(conn, row["id"])

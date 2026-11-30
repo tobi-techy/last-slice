@@ -379,11 +379,15 @@ def _chat(
     if reply_status == "sent":
         _record_message(conn, claim_id, source=claim.source, body=line, direction="outbound", now=now)
     claimants.sync_counters(conn, claimant["id"])
-    agents.remember(
-        conn,
-        claimant["id"],
-        f"They wrote: {(claim.text or '').strip()[:240]}\nYou answered: {line[:240]}",
-    )
+    if claim.source != "inbox":
+        # Mail read through the inbox reader stays in the process that read it: a
+        # memory line written from it would show up on a public card the next time
+        # this person writes through a door that is allowed to answer.
+        agents.remember(
+            conn,
+            claimant["id"],
+            f"They wrote: {(claim.text or '').strip()[:240]}\nYou answered: {line[:240]}",
+        )
     fresh = _get(conn, claim_id)
     assert fresh is not None
     return {
@@ -678,13 +682,16 @@ def _finish(
         (delivery, reply_status, reply_error, row["id"]),
     )
     conn.commit()
-    agents.remember(
-        conn,
-        fresh["claimant_id"],
-        f"You {'gave them this' if status in GRANTED_STATUSES else 'turned this down'} "
-        f"their ask for {fresh['category']}: "
-        f"{(fresh['ask_summary'] or fresh['raw_text'] or '')[:200]}",
-    )
+    if fresh["source"] != "inbox":
+        # Same rule as the chat path: nothing read from the owner's mailbox is
+        # summarised anywhere a public page can reach it.
+        agents.remember(
+            conn,
+            fresh["claimant_id"],
+            f"You {'gave them this' if status in GRANTED_STATUSES else 'turned this down'} "
+            f"their ask for {fresh['category']}: "
+            f"{(fresh['ask_summary'] or fresh['raw_text'] or '')[:200]}",
+        )
     return {"claim": _get(conn, row["id"]), "delivery": delivery}
 
 
@@ -803,9 +810,18 @@ def chats(conn: sqlite3.Connection, limit: int = 6) -> list[dict[str, Any]]:
 def claim_view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
     factors = json.loads(row["factors"] or "{}")
     rate, granted, decisions = claimants.take_rate(conn, row["claimant_id"])
-    neighbours = vectors.neighbours(
-        conn, f"{row['category']} {row['ask_summary']} {row['raw_text']}", exclude_claimant=row["claimant_id"]
-    )
+    from_inbox = row["source"] == "inbox"
+    if from_inbox:
+        # A card for mail the reader pulled shows that mail and nothing else. The
+        # neighbour line would name other people's history beside it, and the agent
+        # card would render a memory this claimant earned through another door, so
+        # both stay empty: an inbox ask has no history worth showing, and no identity
+        # worth showing it for.
+        neighbours: list[dict[str, Any]] = []
+    else:
+        neighbours = vectors.neighbours(
+            conn, f"{row['category']} {row['ask_summary']} {row['raw_text']}", exclude_claimant=row["claimant_id"]
+        )
     return {
         "id": row["id"],
         "claimant_id": row["claimant_id"],
@@ -845,7 +861,7 @@ def claim_view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
             "claims_denied": row["claims_denied"],
         },
         "neighbours": neighbours,
-        "agent": agents.card(conn, row["claimant_id"]),
+        "agent": None if from_inbox else agents.card(conn, row["claimant_id"]),
         "thread": thread(conn, row["id"]),
         "mail_message_id": row["mail_message_id"],
         "thread_ref": row["thread_ref"],

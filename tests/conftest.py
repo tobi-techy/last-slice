@@ -16,7 +16,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app import connectors, db  # noqa: E402
+from app import connectors, db, inbox  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -45,9 +45,16 @@ def isolated_state(monkeypatch, tmp_path):
         "INKBOX_MAILBOX",
         "INKBOX_OWN_NUMBERS",
         "LAST_SLICE_PUBLIC_URL",
+        "COMPOSIO_BASE_URL",
+        "COMPOSIO_CONNECTED_ACCOUNT_ID",
+        "COMPOSIO_USER_ID",
+        "INBOX_QUERY",
+        "INBOX_POLL_SECONDS",
+        "INBOX_OWN_ADDRESSES",
     ):
         monkeypatch.delenv(name, raising=False)
     connectors.reset_cache()
+    inbox.reset()
     db.init_db()
 
     # A neutral baseline: nothing is pre-approved, so a human decides every claim
@@ -63,6 +70,7 @@ def isolated_state(monkeypatch, tmp_path):
         connection.close()
     yield
     connectors.reset_cache()
+    inbox.reset()
 
 
 @pytest.fixture()

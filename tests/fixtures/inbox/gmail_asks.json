@@ -1,0 +1,36 @@
+{
+  "data": {
+    "messages": [
+      {
+        "messageId": "18f2c1a4d9b7e001",
+        "threadId": "18f2c1a4d9b7e001",
+        "subject": "Call before Friday about the deck",
+        "sender": "Tunde Bakare <tunde.bakare@example.com>",
+        "to": "slice-ai@inkboxmail.com",
+        "messageTimestamp": "2026-11-29T09:12:04Z",
+        "labelIds": ["INBOX", "UNREAD"],
+        "preview": {
+          "subject": "Call before Friday about the deck",
+          "body": "Hey Tobi, could you spare 40 minutes for a call before Friday? I want to walk you through the deck Varad and I are shipping."
+        }
+      },
+      {
+        "messageId": "18f2c1a4d9b7e002",
+        "threadId": "18f2c1a4d9b7e002",
+        "subject": "Hello from Yaba",
+        "sender": "Halima Yusuf <halima.yusuf@example.com>",
+        "to": "slice-ai@inkboxmail.com",
+        "messageTimestamp": "2026-11-29T07:40:11Z",
+        "labelIds": ["INBOX"],
+        "preview": {
+          "subject": "Hello from Yaba",
+          "body": "Hi, hope Lagos is treating you well."
+        }
+      }
+    ],
+    "nextPageToken": "",
+    "resultSizeEstimate": 2
+  },
+  "error": null,
+  "successful": true
+}

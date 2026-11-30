@@ -20,7 +20,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from . import actions, agents, claimants, connectors, db, inkbox, intake, llm, scoring, voice
+from . import actions, agents, claimants, connectors, db, inbox, inkbox, intake, llm, scoring, voice
 from . import __version__
 
 log = logging.getLogger("lastslice")
@@ -66,8 +66,13 @@ templates.env.filters["when"] = _when
 async def lifespan(app: FastAPI):
     db.init_db()
     llm.announce()
+    reader = inbox.start_poller()
     log.info("last slice ready at %s", db.db_path())
-    yield
+    try:
+        yield
+    finally:
+        if reader is not None:
+            reader.cancel()
 
 
 app = FastAPI(title="Last Slice", version=__version__, lifespan=lifespan)
@@ -75,6 +80,20 @@ app.mount("/static", StaticFiles(directory=str(BASE / "static")), name="static")
 
 
 # ---------------------------------------------------------------- helpers
+
+
+def _revealed(request: Request) -> bool:
+    """Whether this request may see what the inbox reader read.
+
+    The desk is public by design, so mail content is the one thing it will not
+    render unless the caller presents the operator token. With no token set there
+    is nothing to prove against, and the safe default wins: redacted.
+    """
+    expected = os.environ.get("LAST_SLICE_TOKEN", "").strip()
+    if not expected:
+        return False
+    supplied = request.headers.get("X-Last-Slice-Token") or request.query_params.get("token") or ""
+    return secrets.compare_digest(supplied, expected)
 
 
 def _guard(request: Request) -> None:
@@ -184,21 +203,29 @@ def _settings_payload(conn) -> dict[str, Any]:
     }
 
 
-def _desk_context(conn) -> dict[str, Any]:
-    pending = actions.pending(conn)
+def _desk_context(conn, *, reveal: bool = False) -> dict[str, Any]:
+    pending = _for_the_page(actions.pending(conn), reveal)
     for claim in pending:
         claim["breakdown"] = _breakdown(claim["factors"])
     return {
         "pending": pending,
-        "recent": actions.recent(conn),
+        "recent": _for_the_page(actions.recent(conn), reveal),
         "stats": actions.stats(conn),
         "week": actions.week(conn),
         "connectors": {**connectors.status(), "imessage": inkbox.wired()},
-        "chats": actions.chats(conn),
+        "inbox": inbox.panel(conn),
+        "chats": _for_the_page(actions.chats(conn), reveal),
         "relationships": sorted(claimants.RELATIONSHIP_WEIGHTS),
         "version": __version__,
         **_settings_payload(conn),
     }
+
+
+def _for_the_page(claims: list[dict[str, Any]], reveal: bool) -> list[dict[str, Any]]:
+    """Mail read by the inbox reader leaves this process without its content."""
+    if reveal:
+        return claims
+    return [inbox.redact(claim) if claim["source"] == "inbox" else claim for claim in claims]
 
 
 # ---------------------------------------------------------------- public
@@ -268,6 +295,7 @@ def healthz():
                 "wired": inkbox.mail_wired(),
                 "chat_replies": db.setting_bool(conn, "chat_replies"),
             },
+            "inbox": inbox.status(conn),
             "thanksgiving": db.setting_bool(conn, "thanksgiving_mode"),
         }
     finally:
@@ -281,7 +309,8 @@ def healthz():
 def desk(request: Request):
     conn = db.connect()
     try:
-        return templates.TemplateResponse(request, "desk.html", {"request": request, **_desk_context(conn)})
+        context = {"request": request, **_desk_context(conn, reveal=_revealed(request))}
+        return templates.TemplateResponse(request, "desk.html", context)
     finally:
         conn.close()
 

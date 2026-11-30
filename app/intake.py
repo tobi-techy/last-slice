@@ -1,9 +1,10 @@
 """Turning the outside world into one shape: a claim.
 
-Six doors, one record. Email arrives from an AgentMail webhook, Slack from an
+Seven doors, one record. Email arrives from an AgentMail webhook, Slack from an
 Events API callback, GitHub from an issue webhook, iMessage and mail from Inkbox
-webhooks, and anything else from a manual POST. Every door is normalised here so
-the scoring code never has to know where a request came from.
+webhooks, the owner's own inbox from the read-only reader, and anything else from
+a manual POST. Every door is normalised here so the scoring code never has to know
+where a request came from — only whether it can answer back.
 
 Nothing in this module is clever about the text: category and stakes come from
 keyword tables a judge can read in ten seconds. The agent's judgement lives in
@@ -405,6 +406,40 @@ def from_email_inkbox(payload: dict[str, Any]) -> Claim | None:
             "has_attachments": bool(message.get("has_attachments")),
             "forwarded_by": forwarder,
         },
+    )
+
+
+def from_inbox(message: dict[str, Any]) -> Claim | None:
+    """A message the read-only reader pulled from the owner's own mailbox.
+
+    The seventh door, and the only one that can never answer: there is no reply
+    path here at all, because the owner's mailbox is not ours to write to. A claim
+    filed from this door is scored and held like every other, and `_deliver`
+    refuses to send it. The handle is namespaced `gmail:` so an ask read from the
+    inbox never folds into a mail thread that can actually be replied to.
+    """
+    message_id = str(message.get("message_id") or "").strip()
+    subject = str(message.get("subject") or "")
+    body = strip_quotes(str(message.get("body") or ""))
+    if not body.strip():
+        # A message that is nothing but a quoted chain still has its subject line,
+        # and the caller already decided it is worth a look.
+        body = strip_quotes(subject)
+    if not (body.strip() or subject.strip()):
+        return None
+    email = str(message.get("email") or "").strip().lower()
+    name = str(message.get("name") or "").strip() or prettify(email)
+    return _claim(
+        source="inbox",
+        text=body or subject,
+        name=name,
+        email=email,
+        handle=f"gmail:{email}" if email else "",
+        subject=subject,
+        external_ref=f"gmail:{message_id}" if message_id else "",
+        message_id=message_id,
+        thread_ref=str(message.get("thread_id") or ""),
+        raw={"received_at": str(message.get("received_at") or "")},
     )
 
 
